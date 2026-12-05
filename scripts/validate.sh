@@ -11,7 +11,7 @@ for tool in actionlint shellcheck python3; do
   command -v "$tool" >/dev/null || { echo "Falta $tool (brew install actionlint shellcheck)"; exit 2; }
 done
 
-run "actionlint" actionlint
+run "actionlint (workflows y plantillas)" actionlint .github/workflows/*.yml workflows-template/*.yml
 run "shellcheck scripts/" shellcheck scripts/*.sh
 run "contratos y referencias" python3 scripts/check-contracts.py
 

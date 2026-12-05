@@ -1,0 +1,26 @@
+# Plantilla: copiar a .github/workflows/release.yml. Publica en ACR solo desde main (subject OIDC ref:refs/heads/main).
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release:
+    name: Release
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/release.yml@main
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      registry: ${{ vars.ACR_LOGIN_SERVER }}
+      image-name: my-service # ajustar
+      azure-client-id: ${{ vars.AZURE_RELEASE_CLIENT_ID }}
+      azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+      azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}

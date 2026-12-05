@@ -1,0 +1,26 @@
+# Plantilla: copiar a .github/workflows/ci.yml del microservicio y ajustar los valores marcados.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  ci:
+    name: CI
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/ci.yml@main
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      java-version: '21'
+      helm-chart: deploy/helm/my-service # ajustar
+      helm-values-file: deploy/helm/my-service/ci/scan-values.yaml # ajustar

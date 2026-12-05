@@ -55,15 +55,22 @@ on:
         type: number
         required: false
         default: 300
-    secrets:
-      AZURE_CLIENT_ID:
-        description: Client ID de la identidad federada (AKS RBAC Writer en el namespace).
+      values-file:
+        description: Archivo de valores adicional del entorno, relativo al repo (p. ej. values-production.yaml). Vacío = solo values.yaml.
+        type: string
+        required: false
+        default: ''
+      azure-client-id:
+        description: Client ID de la identidad federada (AKS Cluster User + AKS RBAC Writer en el namespace).
+        type: string
         required: true
-      AZURE_TENANT_ID:
+      azure-tenant-id:
         description: Tenant ID de Entra ID.
+        type: string
         required: true
-      AZURE_SUBSCRIPTION_ID:
+      azure-subscription-id:
         description: Suscripción del clúster.
+        type: string
         required: true
     outputs:
       endpoint:
@@ -102,18 +109,20 @@ jobs:
           [[ "$IMAGE" =~ ^[^@[:space:]]+@sha256:[a-f0-9]{64}$ ]] || { echo "::error::image debe ser registry/name@sha256:<digest> (nunca un tag)"; exit 1; }
           mkdir -p "$EVIDENCE_DIR"
 
+      # Repo consumidor (github.repository) en el commit validado: chart y values versionados con el código.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: ${{ github.repository }}
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Connect to AKS
         uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/aks-connect@main
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
           cluster-name: ${{ inputs.aks-cluster-name }}
           resource-group: ${{ inputs.aks-resource-group }}
 
@@ -121,9 +130,11 @@ jobs:
       - name: Helm upgrade --install
         env:
           CHART: ${{ inputs.chart-path }}
+          VALUES_FILE: ${{ inputs.values-file }}
         run: |
           set -euo pipefail
-          helm upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE" \
+          values=(); if [[ -n "$VALUES_FILE" ]]; then values=(-f "$VALUES_FILE"); fi
+          helm upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE" "${values[@]}" \
             --set-string image.repository="${IMAGE%@*}" --set-string image.digest="${IMAGE#*@}" \
             --wait --rollback-on-failure --timeout "${TIMEOUT}s" --history-max 10
           helm history "$RELEASE" -n "$NAMESPACE" --max 5 | tee "$EVIDENCE_DIR/helm-history.txt"

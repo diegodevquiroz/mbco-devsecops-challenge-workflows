@@ -2,13 +2,13 @@ name: AKS Connect
 description: Autentica en Azure por OIDC, instala kubectl, kubelogin y Helm, y configura el contexto de un AKS con Entra ID + Azure RBAC.
 inputs:
   client-id:
-    description: Client ID de la identidad federada (pasar desde un secret).
+    description: Client ID de la identidad federada (GitHub Variable).
     required: true
   tenant-id:
-    description: Tenant ID de Entra ID (pasar desde un secret).
+    description: Tenant ID de Entra ID (GitHub Variable).
     required: true
   subscription-id:
-    description: Suscripción del clúster (pasar desde un secret).
+    description: Suscripción del clúster (GitHub Variable).
     required: true
   cluster-name:
     description: Nombre del clúster AKS.

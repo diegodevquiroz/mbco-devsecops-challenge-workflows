@@ -1,0 +1,138 @@
+# Release de una imagen de contenedor: build + tests -> build de imagen -> Trivy (gate) + SBOM -> push a ACR (OIDC)
+# -> metadatos de release (imagen por digest, commit y trazabilidad) para que el despliegue no use tags.
+# Sin environment: el subject OIDC es la rama (p. ej. ref:refs/heads/main), federado solo a la identidad con AcrPush.
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: Login server del ACR (ej. myacr.azurecr.io).
+        type: string
+        required: true
+      image-name:
+        description: Repositorio de la imagen en el registry, sin tag.
+        type: string
+        required: true
+      dockerfile:
+        description: Ruta del Dockerfile.
+        type: string
+        required: false
+        default: Dockerfile
+      java-version:
+        description: Versión de Java (Temurin).
+        type: string
+        required: false
+        default: '21'
+      maven-version:
+        description: Versión exacta de Maven (X.Y.Z). Vacío = Maven del runner.
+        type: string
+        required: false
+        default: ''
+      severity:
+        description: Severidades de Trivy que bloquean la publicación.
+        type: string
+        required: false
+        default: CRITICAL,HIGH
+      azure-client-id:
+        description: Client ID de la identidad de release (AcrPush).
+        type: string
+        required: true
+      azure-tenant-id:
+        description: Tenant ID de Entra ID.
+        type: string
+        required: true
+      azure-subscription-id:
+        description: Suscripción que contiene el ACR.
+        type: string
+        required: true
+    outputs:
+      image:
+        description: Imagen publicada por digest (registry/name@sha256:...).
+        value: ${{ jobs.image.outputs.image }}
+      digest:
+        description: Digest sha256 de la imagen publicada.
+        value: ${{ jobs.image.outputs.digest }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Maven build
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/maven-build@main
+        with:
+          java-version: ${{ inputs.java-version }}
+          maven-version: ${{ inputs.maven-version }}
+
+  image:
+    name: Build, scan and push image
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build, scan and push
+        id: push
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/docker-build-push@main
+        with:
+          registry: ${{ inputs.registry }}
+          image-name: ${{ inputs.image-name }}
+          dockerfile: ${{ inputs.dockerfile }}
+          severity: ${{ inputs.severity }}
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
+
+      # Contrato con el despliegue: se despliega este digest, validado contra el commit del run.
+      - name: Write release metadata
+        shell: bash
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ steps.push.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          jq -n --arg image "$IMAGE" --arg digest "$DIGEST" --arg tag "$TAG" \
+            --arg commit "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg repository "$GITHUB_REPOSITORY" \
+            --arg actor "$GITHUB_ACTOR" --arg run_id "$GITHUB_RUN_ID" \
+            --arg run_url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --arg created_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{image: $image, digest: $digest, tag: $tag, commit: $commit, ref: $ref, repository: $repository,
+              actor: $actor, run_id: $run_id, run_url: $run_url, created_at: $created_at}' > release/release-metadata.json
+          cat release/release-metadata.json
+          {
+            echo "### Imagen publicada"
+            echo "- Digest (se despliega este): \`${IMAGE}\`"
+            echo "- Tag informativo: \`${TAG}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-metadata
+          path: release/release-metadata.json
+          if-no-files-found: error
+          retention-days: 90

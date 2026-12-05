@@ -1,0 +1,60 @@
+# Plantilla: copiar a .github/workflows/infra.yml. PR -> validate; push a main -> apply; manual -> plan/apply/destroy.
+# Destroy nunca es automático: solo workflow_dispatch y siempre con aprobación del environment infrastructure.
+name: Infrastructure
+
+on:
+  pull_request:
+    branches: [main]
+    paths: [infra/**]
+  push:
+    branches: [main]
+    paths: [infra/**]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Operación de Terraform.
+        type: choice
+        options: [plan, apply, destroy]
+        default: plan
+
+concurrency:
+  group: infrastructure
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  terraform:
+    name: Terraform
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/terraform-apply.yml@main
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      action: ${{ github.event_name == 'pull_request' && 'validate' || github.event_name == 'push' && 'apply' || inputs.action }}
+      working-directory: infra
+      var-file: production.tfvars
+      state-resource-group: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+      state-storage-account: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+      plan-environment: infrastructure-plan
+      apply-environment: infrastructure
+      azure-client-id: ${{ vars.AZURE_INFRA_CLIENT_ID }}
+      azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+      azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+  bootstrap:
+    name: AKS bootstrap
+    needs: terraform
+    if: ${{ github.event_name == 'push' || inputs.action == 'apply' }}
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/aks-bootstrap.yml@main
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: infrastructure-plan
+      aks-cluster-name: my-aks # ajustar
+      aks-resource-group: my-rg # ajustar
+      namespace: my-namespace # ajustar
+      azure-client-id: ${{ vars.AZURE_INFRA_CLIENT_ID }}
+      azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+      azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}

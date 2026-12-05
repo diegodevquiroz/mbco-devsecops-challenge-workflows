@@ -27,15 +27,21 @@ on:
         type: number
         required: false
         default: 600
-    secrets:
-      AZURE_CLIENT_ID:
-        description: Client ID de la identidad federada (requiere AKS RBAC Cluster Admin).
+      environment:
+        description: GitHub Environment del job (fija el subject OIDC de la identidad de infraestructura).
+        type: string
         required: true
-      AZURE_TENANT_ID:
+      azure-client-id:
+        description: Client ID de la identidad federada (AKS RBAC Cluster Admin).
+        type: string
+        required: true
+      azure-tenant-id:
         description: Tenant ID de Entra ID.
+        type: string
         required: true
-      AZURE_SUBSCRIPTION_ID:
+      azure-subscription-id:
         description: Suscripción del clúster.
+        type: string
         required: true
     outputs:
       ingress-ip:
@@ -49,6 +55,7 @@ jobs:
     name: Bootstrap ${{ inputs.aks-cluster-name }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: ${{ inputs.environment }}
     concurrency:
       group: aks-bootstrap-${{ inputs.aks-cluster-name }}
       cancel-in-progress: false
@@ -67,9 +74,9 @@ jobs:
       - name: Connect to AKS
         uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/aks-connect@main
         with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
           cluster-name: ${{ inputs.aks-cluster-name }}
           resource-group: ${{ inputs.aks-resource-group }}
 

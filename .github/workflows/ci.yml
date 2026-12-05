@@ -1,0 +1,209 @@
+# CI de seguridad y calidad para Pull Requests y main. Jobs en paralelo, todos bloqueantes:
+# build + tests (Maven), SAST (CodeQL), SCA (Dependency Review), secretos (Trivy fs) e IaC (Checkov).
+name: CI
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: Versión de Java (Temurin).
+        type: string
+        required: false
+        default: '21'
+      maven-version:
+        description: Versión exacta de Maven (X.Y.Z). Vacío = Maven del runner.
+        type: string
+        required: false
+        default: ''
+      codeql-language:
+        description: Lenguaje de CodeQL (java-kotlin, python, ...). Se analiza con build-mode none.
+        type: string
+        required: false
+        default: java-kotlin
+      codeql-fail-on-severity:
+        description: Bloquea alertas CodeQL con security-severity >= umbral (9.0 critical, 7.0 high, 4.0 medium).
+        type: string
+        required: false
+        default: '7.0'
+      dependency-fail-on-severity:
+        description: Severidad mínima que bloquea en Dependency Review (low, moderate, high, critical).
+        type: string
+        required: false
+        default: high
+      checkov-framework:
+        description: Frameworks de Checkov sobre el repo, separados por coma. Vacío = autodetección.
+        type: string
+        required: false
+        default: ''
+      helm-chart:
+        description: Chart Helm a renderizar y escanear con Checkov. Vacío = omitir.
+        type: string
+        required: false
+        default: ''
+      helm-values-file:
+        description: Valores para renderizar el chart en el escaneo.
+        type: string
+        required: false
+        default: ''
+      trivy-version:
+        description: Versión de Trivy para el escaneo de secretos.
+        type: string
+        required: false
+        default: v0.76.2
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Maven build
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/maven-build@main
+        with:
+          java-version: ${{ inputs.java-version }}
+          maven-version: ${{ inputs.maven-version }}
+
+  sast:
+    name: SAST (CodeQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ inputs.codeql-language }}
+          build-mode: none
+          queries: security-extended
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ inputs.codeql-language }}
+          output: ${{ runner.temp }}/codeql-results
+
+      # CodeQL no falla por sí mismo: se cruza cada resultado con la security-severity de su regla.
+      - name: Enforce severity gate
+        shell: bash
+        env:
+          THRESHOLD: ${{ inputs.codeql-fail-on-severity }}
+          RESULTS: ${{ runner.temp }}/codeql-results
+        run: |
+          set -euo pipefail
+          [[ "$THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::codeql-fail-on-severity inválido: '$THRESHOLD'"; exit 1; }
+          count="$(jq -s --argjson t "$THRESHOLD" '
+            [ .[].runs[] as $run
+              | (($run.tool.driver.rules // []) + [ $run.tool.extensions[]?.rules[]? ]) as $rules
+              | $run.results[]?
+              | select((.suppressions // []) | length == 0)
+              | . as $r
+              | ([ $rules[] | select(.id == $r.ruleId) ][0].properties["security-severity"] // "0" | tonumber)
+              | select(. >= $t) ] | length' "$RESULTS"/*.sarif)"
+          echo "CodeQL: **${count}** alerta(s) con security-severity >= ${THRESHOLD}" >> "$GITHUB_STEP_SUMMARY"
+          if (( count > 0 )); then echo "::error::CodeQL: ${count} alerta(s) >= ${THRESHOLD} (ver Security > Code scanning)"; exit 1; fi
+
+  sca:
+    name: SCA (Dependency Review)
+    # Compara base y head del PR: en otros eventos no aplica.
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dependency review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: ${{ inputs.dependency-fail-on-severity }}
+          fail-on-scopes: runtime
+
+  secrets:
+    name: Secret scan (Trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      REPORT_DIR: ${{ github.workspace }}/.secret-reports
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ inputs.trivy-version }}
+          cache: true
+
+      # Evidencia en el pipeline; GitHub Secret Scanning + push protection cubren el historial y el push.
+      - name: Scan repository for secrets
+        id: scan
+        run: |
+          set -euo pipefail
+          mkdir -p "$REPORT_DIR"
+          trivy fs --scanners secret --exit-code 0 --no-progress --skip-dirs .git \
+            --format json --output "$REPORT_DIR/trivy-secrets.json" .
+          trivy convert --format table "$REPORT_DIR/trivy-secrets.json"
+          count="$(jq '[.Results[]?.Secrets[]?] | length' "$REPORT_DIR/trivy-secrets.json")"
+          echo "findings=${count}" >> "$GITHUB_OUTPUT"
+          echo "Trivy secrets: **${count}** hallazgo(s)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload secret scan report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secret-reports
+          path: .secret-reports/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Enforce secret policy
+        env:
+          FINDINGS: ${{ steps.scan.outputs.findings }}
+        run: |
+          if (( FINDINGS > 0 )); then echo "::error::Se detectaron ${FINDINGS} secreto(s) en el repositorio."; exit 1; fi
+
+  iac:
+    name: IaC scan (Checkov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkov
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/checkov-scan@main
+        with:
+          framework: ${{ inputs.checkov-framework }}
+          helm-chart: ${{ inputs.helm-chart }}
+          helm-values-file: ${{ inputs.helm-values-file }}

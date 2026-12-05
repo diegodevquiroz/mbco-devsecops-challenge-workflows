@@ -1,0 +1,144 @@
+name: Docker Build and Push
+description: Construye la imagen, la escanea con Trivy (vulnerabilidades con fix y secretos), genera el SBOM y SOLO si pasa el gate la publica en ACR por OIDC. Devuelve la referencia inmutable por digest.
+inputs:
+  registry:
+    description: Login server del ACR (ej. myacr.azurecr.io).
+    required: true
+  image-name:
+    description: Repositorio de la imagen en el registry, sin tag.
+    required: true
+  image-tag:
+    description: Tag de la imagen. Vacío = SHA completo del commit (nunca latest).
+    required: false
+    default: ''
+  context:
+    description: Contexto de build de Docker.
+    required: false
+    default: '.'
+  dockerfile:
+    description: Ruta del Dockerfile.
+    required: false
+    default: Dockerfile
+  severity:
+    description: Severidades de Trivy que bloquean la publicación.
+    required: false
+    default: CRITICAL,HIGH
+  trivy-version:
+    description: Versión de Trivy.
+    required: false
+    default: v0.76.2
+  client-id:
+    description: Client ID de la identidad federada con AcrPush (GitHub Variable).
+    required: true
+  tenant-id:
+    description: Tenant ID de Entra ID (GitHub Variable).
+    required: true
+  subscription-id:
+    description: Suscripción que contiene el ACR (GitHub Variable).
+    required: true
+outputs:
+  image:
+    description: Referencia inmutable publicada (registry/name@sha256:...).
+    value: ${{ steps.push.outputs.image }}
+  digest:
+    description: Digest sha256 de la imagen publicada.
+    value: ${{ steps.push.outputs.digest }}
+  tag:
+    description: Referencia por tag publicada (registry/name:tag), solo informativa.
+    value: ${{ steps.meta.outputs.image }}
+runs:
+  using: composite
+  steps:
+    - name: Compute image reference
+      id: meta
+      shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+        IMAGE_NAME: ${{ inputs.image-name }}
+        IMAGE_TAG: ${{ inputs.image-tag }}
+      run: |
+        set -euo pipefail
+        [[ "$REGISTRY" =~ ^[a-z0-9]+\.azurecr\.io$ ]] || { echo "::error::registry inválido: '$REGISTRY'"; exit 1; }
+        [[ "$IMAGE_NAME" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]] || { echo "::error::image-name inválido: '$IMAGE_NAME'"; exit 1; }
+        tag="${IMAGE_TAG:-$GITHUB_SHA}"
+        [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ && "$tag" != latest ]] || { echo "::error::image-tag inválido: '$tag'"; exit 1; }
+        { echo "repository=${REGISTRY}/${IMAGE_NAME}"; echo "image=${REGISTRY}/${IMAGE_NAME}:${tag}"; } >> "$GITHUB_OUTPUT"
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: Build image (local, not pushed)
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.dockerfile }}
+        tags: ${{ steps.meta.outputs.image }}
+        load: true
+        push: false
+        provenance: false
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Set up Trivy
+      uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+      with:
+        version: ${{ inputs.trivy-version }}
+        cache: true
+
+    - name: Trivy scan and SBOM
+      id: scan
+      shell: bash
+      env:
+        IMAGE: ${{ steps.meta.outputs.image }}
+        SEVERITY: ${{ inputs.severity }}
+        REPORT_DIR: ${{ github.workspace }}/.image-reports
+      run: |
+        set -euo pipefail
+        mkdir -p "$REPORT_DIR"
+        # Solo vulnerabilidades con fix disponible (accionables) y secretos embebidos en la imagen.
+        trivy image --scanners "vuln,secret" --severity "$SEVERITY" --ignore-unfixed --exit-code 0 --no-progress \
+          --format json --output "$REPORT_DIR/trivy-image.json" "$IMAGE"
+        trivy convert --format table "$REPORT_DIR/trivy-image.json"
+        trivy convert --format sarif --output "$REPORT_DIR/trivy-image.sarif" "$REPORT_DIR/trivy-image.json"
+        trivy image --no-progress --format cyclonedx --output "$REPORT_DIR/sbom.cdx.json" "$IMAGE"
+        count="$(jq '[.Results[]? | ((.Vulnerabilities // [])[]), ((.Secrets // [])[])] | length' "$REPORT_DIR/trivy-image.json")"
+        echo "findings=${count}" >> "$GITHUB_OUTPUT"
+        echo "Trivy: **${count}** hallazgo(s) ${SEVERITY}" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload image reports
+      if: ${{ always() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: image-reports
+        path: .image-reports/
+        if-no-files-found: ignore
+        retention-days: 30
+
+    - name: Enforce vulnerability policy
+      shell: bash
+      env:
+        FINDINGS: ${{ steps.scan.outputs.findings }}
+      run: |
+        if (( FINDINGS > 0 )); then echo "::error::La imagen tiene ${FINDINGS} hallazgo(s); no se publicará."; exit 1; fi
+
+    - name: Azure login (OIDC)
+      uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      with:
+        client-id: ${{ inputs.client-id }}
+        tenant-id: ${{ inputs.tenant-id }}
+        subscription-id: ${{ inputs.subscription-id }}
+
+    - name: Push image
+      id: push
+      shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+        IMAGE: ${{ steps.meta.outputs.image }}
+        REPOSITORY: ${{ steps.meta.outputs.repository }}
+      run: |
+        set -euo pipefail
+        az acr login --name "${REGISTRY%%.*}"
+        docker push "$IMAGE"
+        ref="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" | grep -F "${REPOSITORY}@" | head -n1)"
+        [[ "$ref" =~ @sha256:[a-f0-9]{64}$ ]] || { echo "::error::No se pudo resolver el digest de ${IMAGE}"; exit 1; }
+        { echo "image=${ref}"; echo "digest=${ref#*@}"; } >> "$GITHUB_OUTPUT"

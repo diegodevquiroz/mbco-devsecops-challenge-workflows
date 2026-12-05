@@ -1,32 +1,26 @@
 # Changelog
 
-Formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · versionado [SemVer](https://semver.org/lang/es/).
+Formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · versionado [SemVer](https://semver.org/lang/es/). Los consumidores fijan el tag mayor `v1`. Cada release publica `vX.Y.Z` y mueve `v1`.
 
-## [Unreleased] → v1.0.0
+## [1.0.0] - sin publicar
 
-Primera versión publicable. Las anteriores no se publicaron como tag, así que no se mantiene compatibilidad con sus nombres.
+Primera versión publicable. No hubo tags anteriores, así que no se mantiene compatibilidad con los nombres previos.
 
 ### Added
-- Reusable workflows atómicos: `java-build`, `codeql`, `dependency-review`, `iac-scan`, `docker-build-push`, `terraform`, `aks-bootstrap` y `helm-deploy`.
-- Composite actions `aks-connect` y `setup-terraform`, consumidas por los workflows.
-- Gates bloqueantes:
-  - CodeQL por `security-severity`.
-  - Dependency Review.
-  - Checkov, que también escanea el chart Helm renderizado.
-  - Trivy antes del push a ACR.
-- Validación E2E vía Ingress, con evidencias guardadas como artefacto.
+- Reusable workflows por etapa:
+  - `ci`: build/tests, CodeQL, Dependency Review, secretos con Trivy y Checkov, en paralelo.
+  - `release`: build, Trivy, SBOM, push a ACR y `release-metadata`.
+  - `helm-deploy`.
+  - `terraform-apply`: validate, plan, apply y destroy con aprobación.
+  - `aks-bootstrap`.
+- Composite actions `maven-build`, `checkov-scan`, `docker-build-push`, `aks-connect` y `setup-terraform`.
+- `workflows-template/` con callers listos para copiar: `ci`, `build-scan-push`, `deploy-aks` y `terraform-apply`.
+- Plan de Terraform guardado en el storage del state (contenedor `tfplan`) en lugar de un artefacto público. Se borra tras el apply.
 
 ### Changed
-- Se simplificó la plataforma. Los consumidores componen las etapas directamente, sin orquestadores intermedios:
-  - `security-scan` pasó a ser `iac-scan`, solo con Checkov. El SCA y los secretos los cubren Dependency Review y GitHub Secret Scanning.
-  - `terraform-plan`, `terraform-apply` e `infra` se unificaron en `terraform`.
-  - `deploy-aks`, `validate-deployment` y `deploy-validate` se unificaron en `helm-deploy`, que solo despliega con Helm y por digest.
-  - `kubectl-setup` pasó a ser `aks-connect`.
-- `docker-build-push` solo usa OIDC, siempre publica el SBOM y genera el artefacto `image-metadata`.
+- Los IDs de Azure pasan como inputs desde GitHub Variables, no como secrets. La autenticación es solo OIDC, y cada etapa usa una identidad distinta.
+- La documentación se consolidó en `README.md`; se eliminó `docs/reference.md`.
 
 ### Removed
-- Orquestadores `pull-request`, `build-scan-push`, `deploy-validate` e `infra`.
-- Composite actions sin uso: `checkov-scan`, `docker-build-push`, `setup-java` y `trivy-scan`.
-- `examples/` y `workflow-templates/`. Los consumidores reales sirven de ejemplo.
-- Documentación duplicada: se consolidó en `README.md` y `docs/reference.md`.
-- `scripts/validate-structure.sh` y la configuración `.claude/` (reglas, skills y agentes), que quedó integrada en `CLAUDE.md`.
+- Workflows atómicos `java-build`, `codeql`, `dependency-review`, `iac-scan`, `docker-build-push` y `terraform`. Su lógica pasó a `ci`, `release`, `terraform-apply` y a las actions.
+- Binarios `examples/` versionados por error.

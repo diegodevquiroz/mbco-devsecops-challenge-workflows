@@ -1,0 +1,37 @@
+# Plantilla mínima: despliegue manual por digest. Para el despliegue automático tras Release
+# (workflow_run + validación de release-metadata) ver deploy-production.yml del repo de la app.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      image-digest:
+        description: Digest a desplegar (sha256:...).
+        type: string
+        required: true
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/helm-deploy.yml@main
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: production
+      aks-cluster-name: my-aks # ajustar
+      aks-resource-group: my-rg # ajustar
+      namespace: my-namespace # ajustar
+      chart-path: deploy/helm/my-service # ajustar
+      values-file: deploy/helm/my-service/values-production.yaml # ajustar
+      release-name: my-service # ajustar
+      image: ${{ vars.ACR_LOGIN_SERVER }}/my-service@${{ inputs.image-digest }}
+      azure-client-id: ${{ vars.AZURE_DEPLOY_CLIENT_ID }}
+      azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+      azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}

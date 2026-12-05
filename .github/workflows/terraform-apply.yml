@@ -1,0 +1,265 @@
+# Ciclo de vida de Terraform en Azure (OIDC, sin secretos):
+#   validate -> fmt -check + validate, sin credenciales (apto para Pull Requests).
+#   plan     -> validate + plan con backend remoto (state locking por lease del blob).
+#   apply    -> plan -> aprobación (apply-environment) -> apply del MISMO plan.
+#   destroy  -> plan -destroy -> aprobación (apply-environment) -> apply del plan de destrucción.
+# El plan binario puede contener valores sensibles: se guarda en el storage del state (contenedor tfplan),
+# no como artefacto de GitHub, y se borra tras el apply.
+name: Terraform Apply
+
+on:
+  workflow_call:
+    inputs:
+      action:
+        description: validate | plan | apply | destroy.
+        type: string
+        required: true
+      working-directory:
+        description: Directorio raíz del módulo Terraform (con backend "azurerm" parcial).
+        type: string
+        required: true
+      var-file:
+        description: Archivo .tfvars relativo a working-directory. Vacío = ninguno.
+        type: string
+        required: false
+        default: ''
+      state-resource-group:
+        description: Resource group del storage del state. Requerido salvo en validate.
+        type: string
+        required: false
+        default: ''
+      state-storage-account:
+        description: Storage account del state; también guarda los planes (contenedor tfplan). Requerido salvo en validate.
+        type: string
+        required: false
+        default: ''
+      plan-environment:
+        description: GitHub Environment del plan (sin reviewers; fija el subject OIDC). Requerido salvo en validate.
+        type: string
+        required: false
+        default: ''
+      apply-environment:
+        description: GitHub Environment del apply/destroy (required reviewers). Requerido en apply y destroy.
+        type: string
+        required: false
+        default: ''
+      terraform-version:
+        description: Versión exacta de Terraform.
+        type: string
+        required: false
+        default: 1.17.2
+      azure-client-id:
+        description: Client ID de la identidad de infraestructura. Requerido salvo en validate.
+        type: string
+        required: false
+        default: ''
+      azure-tenant-id:
+        description: Tenant ID de Entra ID. Requerido salvo en validate.
+        type: string
+        required: false
+        default: ''
+      azure-subscription-id:
+        description: Suscripción de destino. Requerido salvo en validate.
+        type: string
+        required: false
+        default: ''
+    outputs:
+      has-changes:
+        description: "'true' si el plan contiene cambios (vacío en validate)."
+        value: ${{ jobs.plan.outputs.has-changes }}
+
+permissions: {}
+
+env:
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: '0'
+  PLAN_CONTAINER: tfplan
+
+jobs:
+  validate:
+    name: Terraform fmt and validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Validate inputs
+        shell: bash
+        env:
+          ACTION: ${{ inputs.action }}
+          REQUIRED: >-
+            state-resource-group=${{ inputs.state-resource-group }}
+            state-storage-account=${{ inputs.state-storage-account }}
+            plan-environment=${{ inputs.plan-environment }}
+            azure-client-id=${{ inputs.azure-client-id }}
+            azure-tenant-id=${{ inputs.azure-tenant-id }}
+            azure-subscription-id=${{ inputs.azure-subscription-id }}
+          APPLY_ENVIRONMENT: ${{ inputs.apply-environment }}
+        run: |
+          set -euo pipefail
+          case "$ACTION" in validate|plan|apply|destroy) ;; *) echo "::error::action inválida: '$ACTION'"; exit 1 ;; esac
+          [[ "$ACTION" == validate ]] && exit 0
+          for pair in $REQUIRED; do
+            [[ -n "${pair#*=}" ]] || { echo "::error::action=${ACTION} requiere el input ${pair%%=*}"; exit 1; }
+          done
+          if [[ "$ACTION" != plan && -z "$APPLY_ENVIRONMENT" ]]; then
+            echo "::error::action=${ACTION} requiere apply-environment (aprobación obligatoria)"; exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Terraform fmt and validate
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@main
+        with:
+          terraform-version: ${{ inputs.terraform-version }}
+          working-directory: ${{ inputs.working-directory }}
+          validate: 'true'
+
+  plan:
+    name: Terraform plan (${{ inputs.action }})
+    needs: validate
+    if: ${{ inputs.action != 'validate' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.plan-environment }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      has-changes: ${{ steps.plan.outputs.has-changes }}
+    env:
+      ARM_USE_OIDC: 'true'
+      ARM_CLIENT_ID: ${{ inputs.azure-client-id }}
+      ARM_TENANT_ID: ${{ inputs.azure-tenant-id }}
+      ARM_SUBSCRIPTION_ID: ${{ inputs.azure-subscription-id }}
+      STATE_RG: ${{ inputs.state-resource-group }}
+      STATE_ACCOUNT: ${{ inputs.state-storage-account }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@main
+        with:
+          terraform-version: ${{ inputs.terraform-version }}
+          validate: 'false'
+
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
+
+      - name: Terraform init (remote backend)
+        run: terraform init -input=false -backend-config="resource_group_name=${STATE_RG}" -backend-config="storage_account_name=${STATE_ACCOUNT}"
+
+      - name: Terraform plan
+        id: plan
+        env:
+          ACTION: ${{ inputs.action }}
+          VAR_FILE: ${{ inputs.var-file }}
+        run: |
+          set -uo pipefail
+          args=(-input=false -lock-timeout=5m -out=tfplan -detailed-exitcode -no-color)
+          if [[ "$ACTION" == destroy ]]; then args+=(-destroy); fi
+          if [[ -n "$VAR_FILE" ]]; then args+=("-var-file=${VAR_FILE}"); fi
+          terraform plan "${args[@]}"
+          case $? in
+            0) echo "has-changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has-changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::terraform plan falló"; exit 1 ;;
+          esac
+
+      # Solo direcciones de recursos y totales: el resumen es público en repos públicos.
+      - name: Plan summary
+        env:
+          ACTION: ${{ inputs.action }}
+          HAS_CHANGES: ${{ steps.plan.outputs.has-changes }}
+        run: |
+          {
+            echo "### Terraform ${ACTION} · plan con cambios: **${HAS_CHANGES}**"
+            [[ "$ACTION" != destroy ]] || echo "> ⚠️ Plan de **destrucción**: requiere aprobación antes de aplicarse."
+            echo '```'
+            terraform show -no-color tfplan | grep -E '^\s*# |^Plan:|^No changes' | head -n 200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Store plan
+        if: ${{ steps.plan.outputs.has-changes == 'true' && inputs.action != 'plan' }}
+        run: |
+          az storage blob upload --auth-mode login --only-show-errors --overwrite \
+            --account-name "$STATE_ACCOUNT" --container-name "$PLAN_CONTAINER" \
+            --name "${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/tfplan" --file tfplan
+
+  apply:
+    name: Terraform ${{ inputs.action }}
+    needs: plan
+    if: ${{ (inputs.action == 'apply' || inputs.action == 'destroy') && needs.plan.outputs.has-changes == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.apply-environment }}
+    concurrency:
+      group: terraform-apply-${{ github.repository }}-${{ inputs.working-directory }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: 'true'
+      ARM_CLIENT_ID: ${{ inputs.azure-client-id }}
+      ARM_TENANT_ID: ${{ inputs.azure-tenant-id }}
+      ARM_SUBSCRIPTION_ID: ${{ inputs.azure-subscription-id }}
+      STATE_RG: ${{ inputs.state-resource-group }}
+      STATE_ACCOUNT: ${{ inputs.state-storage-account }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@main
+        with:
+          terraform-version: ${{ inputs.terraform-version }}
+          validate: 'false'
+
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
+
+      - name: Retrieve reviewed plan
+        run: |
+          az storage blob download --auth-mode login --only-show-errors \
+            --account-name "$STATE_ACCOUNT" --container-name "$PLAN_CONTAINER" \
+            --name "${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/tfplan" --file tfplan
+
+      - name: Terraform init (remote backend)
+        run: terraform init -input=false -backend-config="resource_group_name=${STATE_RG}" -backend-config="storage_account_name=${STATE_ACCOUNT}"
+
+      # Aplica exactamente el plan aprobado; si el state cambió desde el plan, Terraform lo rechaza (stale plan).
+      - name: Terraform apply (saved plan)
+        run: terraform apply -input=false -lock-timeout=5m -no-color tfplan
+
+      # Solo tras éxito: si el apply falla por un error transitorio, el job puede re-ejecutarse con el mismo plan.
+      - name: Delete stored plan
+        run: |
+          az storage blob delete --auth-mode login --only-show-errors \
+            --account-name "$STATE_ACCOUNT" --container-name "$PLAN_CONTAINER" \
+            --name "${GITHUB_REPOSITORY}/${GITHUB_RUN_ID}/tfplan" || true

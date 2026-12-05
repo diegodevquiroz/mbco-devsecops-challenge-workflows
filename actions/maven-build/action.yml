@@ -1,0 +1,60 @@
+name: Maven Build
+description: Instala JDK Temurin y, opcionalmente, una versión exacta de Maven verificada por SHA-512; ejecuta mvn verify y publica tests y cobertura.
+inputs:
+  java-version:
+    description: Versión de Java (Temurin).
+    required: false
+    default: '21'
+  maven-version:
+    description: Versión exacta de Maven (X.Y.Z). Vacío = Maven del runner.
+    required: false
+    default: ''
+  working-directory:
+    description: Directorio que contiene el pom.xml.
+    required: false
+    default: '.'
+runs:
+  using: composite
+  steps:
+    - name: Set up JDK
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        java-version: ${{ inputs.java-version }}
+        distribution: temurin
+        cache: maven
+        cache-dependency-path: ${{ inputs.working-directory }}/pom.xml
+
+    - name: Install Maven
+      if: ${{ inputs.maven-version != '' }}
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        MAVEN_VERSION: ${{ inputs.maven-version }}
+      run: |
+        set -euo pipefail
+        [[ "$MAVEN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::maven-version debe ser X.Y.Z"; exit 1; }
+        base="https://archive.apache.org/dist/maven/maven-${MAVEN_VERSION%%.*}/${MAVEN_VERSION}/binaries"
+        file="apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+        curl -fsSL --retry 3 "${base}/${file}" -o "$file"
+        curl -fsSL --retry 3 "${base}/${file}.sha512" -o "${file}.sha512"
+        echo "$(cut -d' ' -f1 "${file}.sha512")  ${file}" | sha512sum -c -
+        tar -xzf "$file"
+        echo "${RUNNER_TEMP}/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+    - name: Build and test
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        mvn --version
+        mvn -B -ntp verify
+
+    - name: Upload test results
+      if: ${{ always() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: java-test-results
+        path: |
+          ${{ inputs.working-directory }}/target/surefire-reports/
+          ${{ inputs.working-directory }}/target/site/jacoco/
+        if-no-files-found: warn
+        retention-days: 14

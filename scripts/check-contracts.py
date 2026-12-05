@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Verifica seguridad, contratos y referencias de la plataforma (complementa a actionlint).
 
-- Acciones de terceros fijadas por SHA de 40 caracteres; las de esta plataforma, por tag.
-- Composite actions propias: existen, reciben solo inputs declarados y todos los requeridos.
-- Reusable workflows: `permissions: {}` arriba, `timeout-minutes` en cada job,
+- Acciones de terceros fijadas por SHA de 40 caracteres; las propias (actions/ y reusable workflows), por tag.
+- Composite actions y reusable workflows propios: existen, reciben solo inputs declarados y todos los requeridos.
+- Workflows: `permissions: {}` arriba en los reusables, `timeout-minutes` en cada job,
   sin `secrets: inherit`, `write-all` ni `pull_request_target`.
 - Sin `${{ inputs|secrets|github.event }}` interpolado en `run:` (inyección): usar `env:`.
-- Referencias: toda composite action se usa en algún workflow y cada workflow/action,
-  con sus inputs, secrets y outputs, está documentado en docs/reference.md.
+- Referencias: toda composite action la usa algún workflow, todo reusable workflow lo usa alguna
+  plantilla de workflows-template/, y cada workflow/action con sus inputs y outputs está en README.md.
 
 Uso: python3 scripts/check-contracts.py   (requiere PyYAML). Salida 0 = OK.
 """
@@ -20,7 +20,8 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 SELF = "mbco-devsecops-challenge-workflows"
 SHA_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
-SELF_ACTION_RE = re.compile(rf"^[^/\s]+/{SELF}/actions/([^@]+)@\S+$")
+OWN_ACTION_RE = re.compile(rf"^[^/\s]+/{SELF}/actions/([^@]+)@v\d+$")
+OWN_WORKFLOW_RE = re.compile(rf"^[^/\s]+/{SELF}/\.github/workflows/([^@]+)\.yml@v\d+$")
 UNSAFE_RUN_RE = re.compile(r"\$\{\{\s*(inputs\.|secrets\.|github\.event\.|github\.head_ref)")
 
 errors: list[str] = []
@@ -34,9 +35,27 @@ def load(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
+def triggers(doc: dict) -> dict:
+    on = doc.get("on", doc.get(True)) or {}
+    return on if isinstance(on, dict) else {k: None for k in ([on] if isinstance(on, str) else on)}
+
+
 workflows = {p: load(p) for p in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+templates = {p: load(p) for p in sorted((ROOT / "workflows-template").glob("*.yml"))}
 actions = {p.parent.name: load(p) for p in sorted((ROOT / "actions").glob("*/action.yml"))}
+reusables = {p.stem: (triggers(d).get("workflow_call") or {}) for p, d in workflows.items() if "workflow_call" in triggers(d)}
 used_actions: set[str] = set()
+used_reusables: set[str] = set()
+
+
+def check_contract(path: Path, ctx: str, kind: str, name: str, declared: dict, given: dict) -> None:
+    for key in given:
+        if key not in declared:
+            err(path, f"{ctx}: input no declarado '{key}' para {kind} {name}")
+    for key, spec in declared.items():
+        spec = spec or {}
+        if spec.get("required") and "default" not in spec and key not in given:
+            err(path, f"{ctx}: falta el input requerido '{key}' de {kind} {name}")
 
 
 def check_steps(path: Path, ctx: str, steps: list) -> None:
@@ -44,43 +63,52 @@ def check_steps(path: Path, ctx: str, steps: list) -> None:
         uses = step.get("uses", "")
         if "run" in step and UNSAFE_RUN_RE.search(str(step["run"])):
             err(path, f"{ctx}: interpolación insegura en run (step '{step.get('name')}'); usar env:")
-        if not uses or uses.startswith("./"):
+        if not uses:
             continue
-        own = SELF_ACTION_RE.match(uses)
+        own = OWN_ACTION_RE.match(uses)
         if own:
             name = own.group(1)
             used_actions.add(name)
-            spec = actions.get(name)
-            if spec is None:
+            if name not in actions:
                 err(path, f"{ctx}: la composite action '{name}' no existe")
-                continue
-            declared = spec.get("inputs") or {}
-            given = step.get("with") or {}
-            for key in given:
-                if key not in declared:
-                    err(path, f"{ctx}: input no declarado '{key}' para actions/{name}")
-            for key, s in declared.items():
-                if (s or {}).get("required") and "default" not in (s or {}) and key not in given:
-                    err(path, f"{ctx}: falta el input requerido '{key}' de actions/{name}")
+            else:
+                check_contract(path, ctx, "actions/", name, actions[name].get("inputs") or {}, step.get("with") or {})
         elif not SHA_RE.match(uses):
-            err(path, f"{ctx}: '{uses}' debe fijarse a un SHA de 40 caracteres")
+            err(path, f"{ctx}: '{uses}' debe fijarse a un SHA de 40 caracteres (o a vN si es propia)")
 
 
-for path, doc in workflows.items():
-    on = doc.get("on", doc.get(True)) or {}
-    reusable = isinstance(on, dict) and "workflow_call" in on
-    if "pull_request_target" in (on if isinstance(on, dict) else {}):
+def check_workflow(path: Path, doc: dict) -> None:
+    on = triggers(doc)
+    if "pull_request_target" in on:
         err(path, "pull_request_target prohibido")
     if doc.get("permissions") == "write-all":
         err(path, "permissions: write-all prohibido")
-    if reusable and doc.get("permissions") != {}:
+    if "workflow_call" in on and doc.get("permissions") != {}:
         err(path, "los reusable workflows deben declarar 'permissions: {}' arriba")
     for job_id, job in (doc.get("jobs") or {}).items():
-        if job.get("secrets") == "inherit":
-            err(path, f"job '{job_id}': secrets: inherit prohibido")
-        if "uses" not in job and "timeout-minutes" not in job:
-            err(path, f"job '{job_id}': falta timeout-minutes")
-        check_steps(path, f"job '{job_id}'", job.get("steps"))
+        ctx = f"job '{job_id}'"
+        if "secrets" in job:
+            err(path, f"{ctx}: no se pasan secrets a los reusables (IDs por inputs; Azure por OIDC)")
+        if "uses" in job:
+            own = OWN_WORKFLOW_RE.match(job["uses"])
+            if not own:
+                err(path, f"{ctx}: '{job['uses']}' debe ser un reusable de la plataforma fijado a vN")
+                continue
+            name = own.group(1)
+            used_reusables.add(name)
+            if name not in reusables:
+                err(path, f"{ctx}: el reusable '{name}' no existe")
+            else:
+                check_contract(path, ctx, "workflow", name, reusables[name].get("inputs") or {}, job.get("with") or {})
+            if "permissions" not in job:
+                err(path, f"{ctx}: declare los permisos mínimos del reusable")
+        elif "timeout-minutes" not in job:
+            err(path, f"{ctx}: falta timeout-minutes")
+        check_steps(path, ctx, job.get("steps"))
+
+
+for path, doc in {**workflows, **templates}.items():
+    check_workflow(path, doc)
 
 for name, doc in actions.items():
     path = ROOT / "actions" / name / "action.yml"
@@ -91,28 +119,23 @@ for name, doc in actions.items():
 
 for name in sorted(set(actions) - used_actions):
     err(ROOT / "actions" / name / "action.yml", "no la usa ningún workflow: elimínela o úsela")
+for name in sorted(set(reusables) - used_reusables):
+    err(ROOT / ".github/workflows" / f"{name}.yml", "ninguna plantilla de workflows-template/ lo usa")
 
-reference = ROOT / "docs/reference.md"
-text = reference.read_text(encoding="utf-8") if reference.exists() else ""
-for path, doc in workflows.items():
-    call = (doc.get("on", doc.get(True)) or {}).get("workflow_call") if isinstance(doc.get("on", doc.get(True)), dict) else None
-    if call is None:
+readme = ROOT / "README.md"
+text = readme.read_text(encoding="utf-8")
+documented = [(f"{n}.yml", c) for n, c in reusables.items()] + [(f"actions/{n}", d) for n, d in actions.items()]
+for title, contract in documented:
+    if not re.search(rf"^#+ `?{re.escape(title)}`?\s*$", text, re.M):
+        err(readme, f"no documenta {title}")
         continue
-    if f"## {path.stem}" not in text:
-        err(reference, f"no documenta {path.name}")
-        continue
-    for kind in ("inputs", "secrets", "outputs"):
-        for key in call.get(kind) or {}:
+    for kind in ("inputs", "outputs"):
+        for key in contract.get(kind) or {}:
             if f"`{key}`" not in text:
-                err(reference, f"{path.name}: '{key}' no documentado")
-for name, doc in actions.items():
-    if f"## {name}" not in text:
-        err(reference, f"no documenta actions/{name}")
-    for key in doc.get("inputs") or {}:
-        if f"`{key}`" not in text:
-            err(reference, f"actions/{name}: '{key}' no documentado")
+                err(readme, f"{title}: '{key}' no documentado")
 
 for e in errors:
     print(f"  ✗ {e}")
-print(f"Workflows: {len(workflows)} | composite actions: {len(actions)} | contratos: {'OK' if not errors else f'{len(errors)} error(es)'}")
+print(f"Reusables: {len(reusables)} | plantillas: {len(templates)} | actions: {len(actions)} | "
+      f"contratos: {'OK' if not errors else f'{len(errors)} error(es)'}")
 sys.exit(1 if errors else 0)
