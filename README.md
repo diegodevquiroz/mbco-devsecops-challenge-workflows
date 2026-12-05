@@ -238,6 +238,7 @@ Autentica en Azure por OIDC, instala kubectl, kubelogin y Helm, y configura el c
 | `cluster-name` | sí | — | Nombre del clúster AKS. |
 | `resource-group` | sí | — | Resource group del clúster AKS. |
 | `kubectl-version` | no | `v1.37.3` | Versión de kubectl. |
+| `kubelogin-version` | no | `v0.2.22` | Versión de kubelogin (fijada; sin ella la action resuelve "latest" con la API de GitHub). |
 | `helm-version` | no | `v4.3.2` | Versión de Helm. |
 
 ### `actions/setup-terraform`
@@ -276,7 +277,7 @@ Además:
 | Tipo | Versión fijada |
 |---|---|
 | Actions de terceros | SHA de 40 caracteres con comentario `# vX.Y.Z` (`actions/*`, `azure/*`, `docker/*`, `github/codeql-action`, `hashicorp/setup-terraform`, `aquasecurity/setup-trivy`, `actions/dependency-review-action`) |
-| Herramientas | Trivy `v0.76.2`, Checkov `3.4.14`, Terraform `1.17.2`, kubectl `v1.37.3`, Helm `v4.3.2`, ingress-nginx chart `4.15.1`, Maven exacto (input) |
+| Herramientas | Trivy `v0.76.2`, Checkov `3.4.14`, Terraform `1.17.2`, kubectl `v1.37.3`, kubelogin `v0.2.22`, Helm `v4.3.2`, ingress-nginx chart `4.15.1`, Maven exacto (input) |
 | Azure | Identidades con federated credentials y roles creados por el repo de infraestructura (ver su `bootstrap/bootstrap.sh`) |
 | GitHub | Environments con *Required reviewers* para apply y deploy; GHAS (CodeQL, Dependency Review, Secret Scanning) en el consumidor |
 
