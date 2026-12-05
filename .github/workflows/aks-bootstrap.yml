@@ -65,7 +65,7 @@ jobs:
         shell: bash
     steps:
       - name: Connect to AKS
-        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/aks-connect@v1
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/aks-connect@main
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}

@@ -91,7 +91,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Terraform (fmt + validate)
-        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@v1
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@main
         with:
           terraform-version: ${{ inputs.terraform-version }}
           working-directory: ${{ inputs.working-directory }}
@@ -181,7 +181,7 @@ jobs:
           path: ${{ inputs.working-directory }}
 
       - name: Set up Terraform
-        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@v1
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@main
         with:
           terraform-version: ${{ inputs.terraform-version }}
           validate: 'false'
