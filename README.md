@@ -6,14 +6,15 @@ Plataforma DevSecOps corporativa sobre GitHub Actions. Ofrece **reusable workflo
 - Azure se autentica solo por OIDC.
 - Las dependencias van fijadas a SHA.
 
-Consumidor de referencia: [`mbco-devsecops-challenge-app`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-app).
+Consumidores de referencia: [`mbco-devsecops-challenge-app`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-app) (CI, release y deploy) y [`mbco-devsecops-challenge-infra`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-infra) (Terraform y bootstrap de AKS, ejecución manual).
 
 ## Arquitectura de la plataforma
 
 ```mermaid
 flowchart LR
-  subgraph CONSUMER[Repo del microservicio]
-    C1[ci.yml] & C2[release.yml] & C3[deploy-production.yml] & C4[infra.yml]
+  subgraph CONSUMER[Repos consumidores]
+    C1[ci.yml] & C2[release.yml] & C3[deploy-production.yml]
+    C4[infra.yml · repo infra]
   end
   subgraph PLATFORM[mbco-devsecops-challenge-workflows @main]
     W1[ci.yml] --> A1[maven-build] & A2[checkov-scan]
@@ -276,7 +277,7 @@ Además:
 |---|---|
 | Actions de terceros | SHA de 40 caracteres con comentario `# vX.Y.Z` (`actions/*`, `azure/*`, `docker/*`, `github/codeql-action`, `hashicorp/setup-terraform`, `aquasecurity/setup-trivy`, `actions/dependency-review-action`) |
 | Herramientas | Trivy `v0.76.2`, Checkov `3.4.14`, Terraform `1.17.2`, kubectl `v1.37.3`, Helm `v4.3.2`, ingress-nginx chart `4.15.1`, Maven exacto (input) |
-| Azure | Identidades con federated credentials y roles creados por el consumidor (ver su `infra/bootstrap/bootstrap.sh`) |
+| Azure | Identidades con federated credentials y roles creados por el repo de infraestructura (ver su `bootstrap/bootstrap.sh`) |
 | GitHub | Environments con *Required reviewers* para apply y deploy; GHAS (CodeQL, Dependency Review, Secret Scanning) en el consumidor |
 
 ## Versionado

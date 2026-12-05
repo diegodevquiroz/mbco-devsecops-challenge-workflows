@@ -5,7 +5,7 @@ Plataforma DevSecOps sobre GitHub Actions:
 - `actions/`: composite actions.
 - `workflows-template/`: plantillas que los microservicios copian como callers. Son ejemplos sin lógica.
 
-El consumidor de referencia es `mbco-devsecops-challenge-app`. Todo se referencia por tag mayor: `@main`.
+Los consumidores de referencia son `mbco-devsecops-challenge-app` (CI, release, deploy) y `mbco-devsecops-challenge-infra` (Terraform, manual). Todo se referencia por tag mayor: `@main`.
 
 ## Reglas
 

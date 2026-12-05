@@ -1,14 +1,10 @@
-# Plantilla: copiar a .github/workflows/infra.yml. PR -> validate; push a main -> apply; manual -> plan/apply/destroy.
-# Destroy nunca es automático: solo workflow_dispatch y siempre con aprobación del environment infrastructure.
+# Plantilla: copiar a .github/workflows/infra.yml del repo de infraestructura. PR -> validate (sin credenciales);
+# manual -> plan/apply/destroy. Nada se aplica en push: apply y destroy siempre con aprobación del environment infrastructure.
 name: Infrastructure
 
 on:
   pull_request:
     branches: [main]
-    paths: [infra/**]
-  push:
-    branches: [main]
-    paths: [infra/**]
   workflow_dispatch:
     inputs:
       action:
@@ -31,8 +27,8 @@ jobs:
       contents: read
       id-token: write
     with:
-      action: ${{ github.event_name == 'pull_request' && 'validate' || github.event_name == 'push' && 'apply' || inputs.action }}
-      working-directory: infra
+      action: ${{ github.event_name == 'pull_request' && 'validate' || inputs.action }}
+      working-directory: . # ajustar
       var-file: production.tfvars
       state-resource-group: ${{ vars.TFSTATE_RESOURCE_GROUP }}
       state-storage-account: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
@@ -45,7 +41,7 @@ jobs:
   bootstrap:
     name: AKS bootstrap
     needs: terraform
-    if: ${{ github.event_name == 'push' || inputs.action == 'apply' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.action == 'apply' }}
     uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/aks-bootstrap.yml@main
     permissions:
       contents: read
