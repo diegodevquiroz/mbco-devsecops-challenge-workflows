@@ -1,0 +1,192 @@
+# Reusable workflow: bootstrap post-aprovisionamiento de AKS (idempotente).
+# Valida acceso (kubectl get nodes), instala Ingress NGINX con Helm, crea el namespace de la aplicación
+# con Pod Security Admission y verifica que todo quede operativo.
+# Contrato documentado en docs/reusable-workflows.md#aks-bootstrap
+name: AKS Bootstrap
+
+on:
+  workflow_call:
+    inputs:
+      aks-cluster-name:
+        description: Nombre del clúster AKS.
+        type: string
+        required: true
+      aks-resource-group:
+        description: Resource group del clúster AKS.
+        type: string
+        required: true
+      namespace:
+        description: Namespace de la aplicación a crear.
+        type: string
+        required: true
+      pod-security-level:
+        description: Nivel de Pod Security Admission aplicado (enforce) al namespace (privileged, baseline, restricted).
+        type: string
+        required: false
+        default: restricted
+      ingress-nginx-chart-version:
+        description: Versión del chart ingress-nginx (https://kubernetes.github.io/ingress-nginx).
+        type: string
+        required: false
+        default: 4.15.1
+      ingress-namespace:
+        description: Namespace del controlador Ingress NGINX.
+        type: string
+        required: false
+        default: ingress-nginx
+      helm-version:
+        description: Versión de Helm.
+        type: string
+        required: false
+        default: v4.3.2
+      kubectl-version:
+        description: Versión de kubectl.
+        type: string
+        required: false
+        default: v1.37.3
+      use-kubelogin:
+        description: Usa kubelogin (clústeres con Entra ID / Azure RBAC y cuentas locales deshabilitadas).
+        type: boolean
+        required: false
+        default: true
+      timeout-seconds:
+        description: Timeout de cada verificación en segundos.
+        type: number
+        required: false
+        default: 600
+    secrets:
+      AZURE_CLIENT_ID:
+        description: Client ID de la identidad federada (requiere permisos de administración del clúster).
+        required: true
+      AZURE_TENANT_ID:
+        description: Tenant ID de Entra ID.
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        description: Suscripción del clúster.
+        required: true
+    outputs:
+      ingress-ip:
+        description: IP pública del Service LoadBalancer de Ingress NGINX.
+        value: ${{ jobs.bootstrap.outputs.ingress-ip }}
+
+permissions: {}
+
+jobs:
+  bootstrap:
+    name: Bootstrap ${{ inputs.aks-cluster-name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: aks-bootstrap-${{ inputs.aks-resource-group }}-${{ inputs.aks-cluster-name }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      ingress-ip: ${{ steps.ingress.outputs.ip }}
+    env:
+      NAMESPACE: ${{ inputs.namespace }}
+      INGRESS_NS: ${{ inputs.ingress-namespace }}
+      TIMEOUT: ${{ inputs.timeout-seconds }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate inputs
+        env:
+          PSA: ${{ inputs.pod-security-level }}
+        run: |
+          set -euo pipefail
+          dns='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+          [[ "$NAMESPACE" =~ $dns ]] || { echo "::error::namespace inválido: '$NAMESPACE'"; exit 1; }
+          [[ "$INGRESS_NS" =~ $dns ]] || { echo "::error::ingress-namespace inválido: '$INGRESS_NS'"; exit 1; }
+          case "$PSA" in privileged|baseline|restricted) ;; *) echo "::error::pod-security-level inválido: '$PSA'"; exit 1 ;; esac
+
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: ${{ inputs.kubectl-version }}
+
+      - name: Set up kubelogin
+        if: ${{ inputs.use-kubelogin }}
+        uses: azure/use-kubelogin@0ce7c36141aa27d4934872cf00b0120804c98a29 # v1.3
+
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ inputs.helm-version }}
+
+      - name: Set AKS context
+        uses: azure/aks-set-context@883bdc8d8d1d0fd87e66cc4ba6f0b618f9eb5281 # v5.0.1
+        with:
+          cluster-name: ${{ inputs.aks-cluster-name }}
+          resource-group: ${{ inputs.aks-resource-group }}
+          use-kubelogin: ${{ inputs.use-kubelogin }}
+
+      - name: Validate cluster access (kubectl get nodes)
+        run: |
+          set -euo pipefail
+          kubectl get nodes -o wide
+          kubectl wait node --all --for=condition=Ready --timeout="${TIMEOUT}s"
+
+      - name: Install Ingress NGINX (Helm, idempotente)
+        env:
+          CHART_VERSION: ${{ inputs.ingress-nginx-chart-version }}
+        run: |
+          set -euo pipefail
+          helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update
+          # La anotación del health probe es necesaria en Azure Load Balancer para el Service de NGINX.
+          helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+            --version "$CHART_VERSION" --namespace "$INGRESS_NS" --create-namespace \
+            --set controller.service.annotations."service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path"=/healthz \
+            --set controller.service.externalTrafficPolicy=Local \
+            --wait --rollback-on-failure --timeout "${TIMEOUT}s"
+
+      - name: Create application namespace (idempotente)
+        env:
+          PSA: ${{ inputs.pod-security-level }}
+        run: |
+          set -euo pipefail
+          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl label namespace "$NAMESPACE" --overwrite \
+            "pod-security.kubernetes.io/enforce=${PSA}" "pod-security.kubernetes.io/warn=${PSA}"
+
+      - name: Validate installed components
+        id: ingress
+        run: |
+          set -euo pipefail
+          kubectl rollout status -n "$INGRESS_NS" deployment/ingress-nginx-controller --timeout="${TIMEOUT}s"
+          kubectl get ingressclass nginx
+          deadline=$((SECONDS + TIMEOUT)); ip=""
+          until [[ -n "$ip" ]]; do
+            ip="$(kubectl get service -n "$INGRESS_NS" ingress-nginx-controller -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+            if [[ -z "$ip" ]]; then
+              if (( SECONDS >= deadline )); then echo "::error::Ingress NGINX sin IP pública tras ${TIMEOUT}s"; exit 1; fi
+              sleep 10
+            fi
+          done
+          kubectl get namespace "$NAMESPACE" --show-labels
+          echo "ip=${ip}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### AKS bootstrap"
+            echo "| Componente | Estado |"
+            echo "|---|---|"
+            echo "| Nodos | $(kubectl get nodes --no-headers | wc -l | tr -d ' ') Ready |"
+            echo "| Ingress NGINX | $(helm list -n "$INGRESS_NS" -f '^ingress-nginx$' -o json | jq -r '.[0].chart') · IP pública \`${ip}\` |"
+            echo "| Namespace | \`${NAMESPACE}\` (Pod Security: $(kubectl get ns "$NAMESPACE" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        run: |
+          kubectl get nodes -o wide || true
+          kubectl get all -n "$INGRESS_NS" -o wide || true
+          kubectl get events -n "$INGRESS_NS" --sort-by=.lastTimestamp | tail -n 30 || true
+          helm history ingress-nginx -n "$INGRESS_NS" || true

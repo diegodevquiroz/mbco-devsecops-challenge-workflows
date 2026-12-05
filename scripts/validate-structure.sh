@@ -15,7 +15,7 @@ EXECUTABLE_WORKFLOWS=("platform-ci.yml")
 
 echo "• Directorios y archivos obligatorios"
 for d in .github/workflows actions workflow-templates docs examples scripts .claude/rules .claude/agents .claude/skills; do
-  [[ -d "$d" ]] && ok "$d/" || fail "falta el directorio $d/"
+  if [[ -d "$d" ]]; then ok "$d/"; else fail "falta el directorio $d/"; fi
 done
 for f in README.md CLAUDE.md CONTRIBUTING.md CHANGELOG.md .gitignore \
          docs/architecture.md docs/reusable-workflows.md docs/composite-actions.md \
@@ -28,12 +28,12 @@ echo "• Ubicación de workflows"
 for legacy in workflows .github/workflows/reusable .github/workflow-templates; do
   [[ -e "$legacy" ]] && fail "ruta obsoleta o inválida presente: $legacy"
 done
-if find .github/workflows -mindepth 1 -type d | grep -q .; then
+if [[ -n "$(find .github/workflows -mindepth 1 -type d)" ]]; then
   fail "GitHub no admite subdirectorios en .github/workflows/"
 fi
 for wf in .github/workflows/*.yml; do
   name="$(basename "$wf")"
-  if printf '%s\n' "${EXECUTABLE_WORKFLOWS[@]}" | grep -qx "$name"; then
+  if grep -qx "$name" <<<"$(printf '%s\n' "${EXECUTABLE_WORKFLOWS[@]}")"; then
     grep -q "workflow_call:" "$wf" && fail "$name está marcado como ejecutable pero declara workflow_call"
   else
     grep -q "^  workflow_call:" "$wf" || fail "$name no declara on.workflow_call (¿debe ir en EXECUTABLE_WORKFLOWS?)"

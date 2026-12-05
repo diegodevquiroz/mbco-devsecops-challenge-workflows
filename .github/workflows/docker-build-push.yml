@@ -194,7 +194,7 @@ jobs:
           IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
         run: |
           set -euo pipefail
-          args=(--scanners vuln,secret --severity "$SEVERITY" --exit-code 0 --no-progress)
+          args=(--scanners "vuln,secret" --severity "$SEVERITY" --exit-code 0 --no-progress)
           if [[ "$IGNORE_UNFIXED" == "true" ]]; then args+=(--ignore-unfixed); fi
           trivy image "${args[@]}" --format json --output "$REPORT_DIR/trivy-image.json" "$IMAGE"
           trivy convert --format table "$REPORT_DIR/trivy-image.json"

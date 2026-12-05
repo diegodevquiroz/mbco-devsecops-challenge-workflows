@@ -1,5 +1,5 @@
 # Reusable workflow: despliega una imagen en AKS autenticando con OIDC (sin client secret).
-# Modo manifiestos (manifests-path) o modo generado (Deployment mínimo endurecido).
+# Modos: Helm (chart-path, recomendado), manifiestos (manifests-path) o generado (Deployment mínimo endurecido).
 # Contrato documentado en docs/reusable-workflows.md#deploy-aks
 name: Deploy to AKS
 
@@ -44,6 +44,31 @@ on:
         default: 1
       manifests-path:
         description: Directorio o archivo de manifiestos del repo consumidor. Vacío usa el modo generado.
+        type: string
+        required: false
+        default: ''
+      chart-path:
+        description: Chart Helm del repo consumidor. Si se indica, se ejecuta helm upgrade --install con image.repository/image.digest.
+        type: string
+        required: false
+        default: ''
+      release-name:
+        description: Nombre del release Helm (modo Helm).
+        type: string
+        required: false
+        default: ''
+      helm-values-file:
+        description: Archivo de valores adicional para el chart (modo Helm). Vacío = values.yaml del chart.
+        type: string
+        required: false
+        default: ''
+      helm-version:
+        description: Versión de Helm (modo Helm).
+        type: string
+        required: false
+        default: v4.3.2
+      ref:
+        description: Commit/ref del repo consumidor a desplegar (manifiestos o chart). Vacío = github.sha.
         type: string
         required: false
         default: ''
@@ -104,11 +129,15 @@ jobs:
       DEPLOYMENT: ${{ inputs.deployment-name }}
       CONTAINER: ${{ inputs.container-name }}
       IMAGE: ${{ inputs.image }}
+      CHART: ${{ inputs.chart-path }}
+      RELEASE: ${{ inputs.release-name }}
     defaults:
       run:
         shell: bash
     steps:
       - name: Validate inputs
+        env:
+          MANIFESTS: ${{ inputs.manifests-path }}
         run: |
           set -euo pipefail
           dns='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
@@ -116,12 +145,20 @@ jobs:
             if [[ ! "${pair#*:}" =~ $dns ]]; then echo "::error::${pair%%:*} no es un nombre DNS-1123 válido: '${pair#*:}'"; exit 1; fi
           done
           if [[ -z "$IMAGE" || "$IMAGE" =~ [[:space:]] ]]; then echo "::error::image inválida"; exit 1; fi
-          [[ "$IMAGE" == *@sha256:* ]] || echo "::warning::Se recomienda desplegar por digest (registry/name@sha256:...)."
+          if [[ -n "$CHART" ]]; then
+            [[ -z "$MANIFESTS" ]] || { echo "::error::chart-path y manifests-path son excluyentes"; exit 1; }
+            [[ "$RELEASE" =~ $dns ]] || { echo "::error::release-name inválido o vacío: '$RELEASE'"; exit 1; }
+            # El modo Helm exige digest inmutable: nunca tags como latest.
+            [[ "$IMAGE" =~ ^[^@[:space:]]+@sha256:[a-f0-9]{64}$ ]] || { echo "::error::El modo Helm requiere image=registry/name@sha256:<digest>"; exit 1; }
+          else
+            [[ "$IMAGE" == *@sha256:* ]] || echo "::warning::Se recomienda desplegar por digest (registry/name@sha256:...)."
+          fi
 
       - name: Checkout
-        if: ${{ inputs.manifests-path != '' }}
+        if: ${{ inputs.manifests-path != '' || inputs.chart-path != '' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Azure login (OIDC)
@@ -147,6 +184,12 @@ jobs:
           resource-group: ${{ inputs.aks-resource-group }}
           use-kubelogin: ${{ inputs.use-kubelogin }}
 
+      - name: Set up Helm
+        if: ${{ inputs.chart-path != '' }}
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ inputs.helm-version }}
+
       - name: Ensure namespace
         if: ${{ inputs.create-namespace }}
         run: kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
@@ -164,8 +207,22 @@ jobs:
           fi
           kubectl set image -n "$NAMESPACE" "deployment/$DEPLOYMENT" "$CONTAINER=$IMAGE"
 
+      - name: Helm upgrade --install
+        if: ${{ inputs.chart-path != '' }}
+        env:
+          VALUES_FILE: ${{ inputs.helm-values-file }}
+          TIMEOUT: ${{ inputs.timeout-seconds }}
+        run: |
+          set -euo pipefail
+          values=(); if [[ -n "$VALUES_FILE" ]]; then values=(-f "$VALUES_FILE"); fi
+          # Idempotente: instala o actualiza. --rollback-on-failure revierte al release anterior si el rollout falla.
+          helm upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE" "${values[@]}" \
+            --set-string image.repository="${IMAGE%@*}" --set-string image.digest="${IMAGE#*@}" \
+            --wait --rollback-on-failure --timeout "${TIMEOUT}s" --history-max 10
+          helm status "$RELEASE" --namespace "$NAMESPACE"
+
       - name: Apply generated deployment
-        if: ${{ inputs.manifests-path == '' }}
+        if: ${{ inputs.manifests-path == '' && inputs.chart-path == '' }}
         env:
           PORT: ${{ inputs.container-port }}
           REPLICAS: ${{ inputs.replicas }}
@@ -220,12 +277,14 @@ jobs:
         if: ${{ failure() }}
         run: |
           kubectl describe deployment -n "$NAMESPACE" "$DEPLOYMENT" || true
-          kubectl get pods -n "$NAMESPACE" -l "app=$DEPLOYMENT" -o wide || true
+          kubectl get pods -n "$NAMESPACE" -o wide || true
+          if [[ -n "$CHART" ]]; then helm history "$RELEASE" -n "$NAMESPACE" || true; fi
           kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp | tail -n 30 || true
           kubectl logs -n "$NAMESPACE" "deployment/$DEPLOYMENT" --all-containers --tail=100 || true
 
       - name: Roll back on failure
-        if: ${{ failure() && inputs.rollback-on-failure }}
+        # En modo Helm el rollback lo hace helm (--rollback-on-failure).
+        if: ${{ failure() && inputs.rollback-on-failure && inputs.chart-path == '' }}
         run: |
           if kubectl rollout undo -n "$NAMESPACE" "deployment/$DEPLOYMENT"; then
             echo "::warning::Rollout fallido; se revirtió a la revisión anterior."
@@ -239,4 +298,5 @@ jobs:
             echo "### Deploy to AKS"
             echo "- Deployment: \`${NAMESPACE}/${DEPLOYMENT}\`"
             echo "- Imagen: \`${IMAGE}\`"
+            if [[ -n "$CHART" ]]; then echo "- Release Helm: \`${RELEASE}\` (chart \`${CHART}\`)"; fi
           } >> "$GITHUB_STEP_SUMMARY"
