@@ -41,6 +41,12 @@ runs:
         tar -xzf "$file"
         echo "${RUNNER_TEMP}/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
 
+    # Add a step to resolve Maven dependencies before building and testing
+    - name: Resolve Maven dependencies
+      shell: bash
+      run: |
+        mvn -B -ntp dependency:resolve
+
     - name: Build and test
       shell: bash
       working-directory: ${{ inputs.working-directory }}
