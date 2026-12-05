@@ -1,0 +1,39 @@
+# Plantilla: CI/CD Java/Maven sobre la plataforma DevSecOps central.
+# Reemplace `your-org` por el owner real del repositorio central y fije la versión (@v1 o un SHA).
+name: Java Maven CI
+
+on:
+  pull_request:
+    branches: [$default-branch]
+  push:
+    branches: [$default-branch]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  pr-validation:
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    uses: your-org/mbco-devsecops-challenge-workflows/.github/workflows/pull-request.yml@v1
+    with:
+      java-version: '21'
+
+  build-scan-push:
+    if: ${{ github.event_name == 'push' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: your-org/mbco-devsecops-challenge-workflows/.github/workflows/build-scan-push.yml@v1
+    with:
+      java-version: '21'
+      image-name: ${{ github.event.repository.name }}
+      registry-url: ${{ vars.ACR_LOGIN_SERVER }}
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}

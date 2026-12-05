@@ -1,0 +1,78 @@
+# Reusable workflow (orquestador): validación de Pull Requests.
+# Compone java-build.yml + security-scan.yml. No publica artefactos desplegables ni usa credenciales cloud.
+# Contrato documentado en docs/reusable-workflows.md#pull-request
+name: Pull Request Validation
+
+on:
+  workflow_call:
+    inputs:
+      run-java-build:
+        description: Ejecuta el build y tests Maven.
+        type: boolean
+        required: false
+        default: true
+      java-version:
+        description: Versión de Java.
+        type: string
+        required: false
+        default: '21'
+      maven-version:
+        description: Versión exacta de Maven (X.Y.Z). Vacío = Maven del runner.
+        type: string
+        required: false
+        default: ''
+      working-directory:
+        description: Directorio del proyecto.
+        type: string
+        required: false
+        default: '.'
+      scan-iac:
+        description: Ejecuta Checkov sobre iac-directory.
+        type: boolean
+        required: false
+        default: false
+      iac-directory:
+        description: Directorio IaC para Checkov.
+        type: string
+        required: false
+        default: ''
+      severity:
+        description: Severidades que bloquean.
+        type: string
+        required: false
+        default: CRITICAL,HIGH
+      fail-on-findings:
+        description: Falla si hay hallazgos de seguridad.
+        type: boolean
+        required: false
+        default: true
+    outputs:
+      project-version:
+        description: project.version del pom.xml (vacío si run-java-build=false).
+        value: ${{ jobs.java-build.outputs.project-version }}
+
+permissions: {}
+
+jobs:
+  java-build:
+    name: Build
+    if: ${{ inputs.run-java-build }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/java-build.yml
+    with:
+      java-version: ${{ inputs.java-version }}
+      maven-version: ${{ inputs.maven-version }}
+      working-directory: ${{ inputs.working-directory }}
+
+  security-scan:
+    name: Security
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security-scan.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      scan-iac: ${{ inputs.scan-iac }}
+      iac-directory: ${{ inputs.iac-directory }}
+      severity: ${{ inputs.severity }}
+      fail-on-findings: ${{ inputs.fail-on-findings }}

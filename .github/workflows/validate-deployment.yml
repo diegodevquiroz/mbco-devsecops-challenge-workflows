@@ -1,0 +1,173 @@
+# Reusable workflow: valida un despliegue en AKS (rollout, réplicas y health check).
+# Contrato documentado en docs/reusable-workflows.md#validate-deployment
+name: Validate Deployment
+
+on:
+  workflow_call:
+    inputs:
+      aks-cluster-name:
+        description: Nombre del clúster AKS.
+        type: string
+        required: true
+      aks-resource-group:
+        description: Resource group del clúster AKS.
+        type: string
+        required: true
+      namespace:
+        description: Namespace de Kubernetes.
+        type: string
+        required: true
+      deployment-name:
+        description: Nombre del Deployment.
+        type: string
+        required: false
+        default: app-deployment
+      timeout-seconds:
+        description: Timeout de cada verificación en segundos.
+        type: number
+        required: false
+        default: 300
+      health-check-path:
+        description: Ruta HTTP verificada dentro del clúster vía kubectl port-forward (ej. /health). Vacío = omitir.
+        type: string
+        required: false
+        default: ''
+      container-port:
+        description: Puerto del contenedor usado por el port-forward.
+        type: number
+        required: false
+        default: 8080
+      health-check-url:
+        description: URL pública opcional a verificar desde el runner (ej. https://app.example.com/health). Vacío = omitir.
+        type: string
+        required: false
+        default: ''
+      use-kubelogin:
+        description: Usa kubelogin (clústeres con Entra ID / Azure RBAC).
+        type: boolean
+        required: false
+        default: false
+      kubectl-version:
+        description: Versión de kubectl.
+        type: string
+        required: false
+        default: v1.37.3
+    secrets:
+      AZURE_CLIENT_ID:
+        description: Client ID de la identidad federada.
+        required: true
+      AZURE_TENANT_ID:
+        description: Tenant ID de Entra ID.
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        description: Suscripción del clúster.
+        required: true
+    outputs:
+      ready-replicas:
+        description: Réplicas listas al finalizar la validación.
+        value: ${{ jobs.validate.outputs.ready-replicas }}
+
+permissions: {}
+
+jobs:
+  validate:
+    name: Validate ${{ inputs.deployment-name }} in ${{ inputs.namespace }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      ready-replicas: ${{ steps.replicas.outputs.ready }}
+    env:
+      NAMESPACE: ${{ inputs.namespace }}
+      DEPLOYMENT: ${{ inputs.deployment-name }}
+      TIMEOUT: ${{ inputs.timeout-seconds }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: ${{ inputs.kubectl-version }}
+
+      - name: Set up kubelogin
+        if: ${{ inputs.use-kubelogin }}
+        uses: azure/use-kubelogin@0ce7c36141aa27d4934872cf00b0120804c98a29 # v1.3
+
+      - name: Set AKS context
+        uses: azure/aks-set-context@883bdc8d8d1d0fd87e66cc4ba6f0b618f9eb5281 # v5.0.1
+        with:
+          cluster-name: ${{ inputs.aks-cluster-name }}
+          resource-group: ${{ inputs.aks-resource-group }}
+          use-kubelogin: ${{ inputs.use-kubelogin }}
+
+      - name: Check rollout status
+        run: kubectl rollout status -n "$NAMESPACE" "deployment/$DEPLOYMENT" --timeout="${TIMEOUT}s"
+
+      - name: Check ready replicas
+        id: replicas
+        run: |
+          set -euo pipefail
+          json="$(kubectl get deployment -n "$NAMESPACE" "$DEPLOYMENT" -o json)"
+          desired="$(jq -r '.spec.replicas // 1' <<<"$json")"
+          ready="$(jq -r '.status.readyReplicas // 0' <<<"$json")"
+          echo "ready=${ready}" >> "$GITHUB_OUTPUT"
+          echo "Réplicas listas: ${ready}/${desired}"
+          if (( ready < desired )); then echo "::error::Réplicas listas ${ready}/${desired}"; exit 1; fi
+
+      - name: In-cluster health check (port-forward)
+        if: ${{ inputs.health-check-path != '' }}
+        env:
+          HEALTH_PATH: ${{ inputs.health-check-path }}
+          PORT: ${{ inputs.container-port }}
+        run: |
+          set -euo pipefail
+          [[ "$HEALTH_PATH" == /* ]] || { echo "::error::health-check-path debe empezar con '/'"; exit 1; }
+          kubectl port-forward -n "$NAMESPACE" "deployment/$DEPLOYMENT" "18080:${PORT}" > "$RUNNER_TEMP/port-forward.log" 2>&1 &
+          pf_pid=$!
+          trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
+          deadline=$((SECONDS + TIMEOUT))
+          until curl -fsS --max-time 5 "http://127.0.0.1:18080${HEALTH_PATH}"; do
+            if (( SECONDS >= deadline )); then
+              echo "::error::Health check falló tras ${TIMEOUT}s: ${HEALTH_PATH}"
+              cat "$RUNNER_TEMP/port-forward.log" || true
+              exit 1
+            fi
+            sleep 5
+          done
+          echo
+          echo "Health check OK: ${HEALTH_PATH}"
+
+      - name: External health check
+        if: ${{ inputs.health-check-url != '' }}
+        env:
+          HEALTH_URL: ${{ inputs.health-check-url }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + TIMEOUT))
+          until curl -fsS --max-time 10 "$HEALTH_URL"; do
+            if (( SECONDS >= deadline )); then echo "::error::Health check externo falló tras ${TIMEOUT}s"; exit 1; fi
+            sleep 5
+          done
+          echo
+          echo "Health check externo OK"
+
+      - name: Pod status
+        if: ${{ always() }}
+        run: kubectl get pods -n "$NAMESPACE" -l "app=$DEPLOYMENT" -o wide || true
+
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        run: |
+          kubectl describe deployment -n "$NAMESPACE" "$DEPLOYMENT" || true
+          kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp | tail -n 30 || true
+          kubectl logs -n "$NAMESPACE" "deployment/$DEPLOYMENT" --all-containers --tail=100 || true

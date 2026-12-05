@@ -1,0 +1,7 @@
+{
+  "name": "Java Maven CI (DevSecOps)",
+  "description": "Build, tests, SCA, secret scanning y publicación de imagen escaneada en ACR usando la plataforma DevSecOps central.",
+  "iconName": "octicon shield-check",
+  "categories": ["Java", "Continuous integration"],
+  "filePatterns": ["^pom\\.xml$"]
+}

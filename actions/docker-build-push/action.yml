@@ -1,0 +1,144 @@
+name: Docker Build and Push
+description: Construye una imagen localmente, la escanea con Trivy y solo la publica si cumple la política.
+inputs:
+  image:
+    description: Repositorio completo sin tag (ej. myacr.azurecr.io/team/app).
+    required: true
+  tag:
+    description: Tag de la imagen. Vacío = sha-<commit corto>.
+    required: false
+    default: ''
+  context:
+    description: Contexto de build.
+    required: false
+    default: '.'
+  dockerfile:
+    description: Ruta del Dockerfile (relativa al workspace).
+    required: false
+    default: Dockerfile
+  push:
+    description: Publica la imagen si pasa el escaneo ('true' | 'false').
+    required: false
+    default: 'true'
+  registry:
+    description: Registry para docker login. Vacío = asume login previo (p. ej. az acr login).
+    required: false
+    default: ''
+  registry-username:
+    description: Usuario del registry (pasar desde un secret).
+    required: false
+    default: ''
+  registry-password:
+    description: Password/token del registry (pasar desde un secret; nunca en texto plano).
+    required: false
+    default: ''
+  scan-image:
+    description: Escanea la imagen antes de publicarla ('true' | 'false').
+    required: false
+    default: 'true'
+  severity:
+    description: Severidades bloqueantes.
+    required: false
+    default: CRITICAL,HIGH
+  ignore-unfixed:
+    description: Ignora vulnerabilidades sin fix ('true' | 'false').
+    required: false
+    default: 'true'
+  fail-on-findings:
+    description: Bloquea el push si hay hallazgos ('true' | 'false').
+    required: false
+    default: 'true'
+  trivy-version:
+    description: Versión de Trivy.
+    required: false
+    default: v0.76.2
+outputs:
+  image-ref:
+    description: Referencia por tag (image:tag).
+    value: ${{ steps.meta.outputs.ref }}
+  image-digest:
+    description: Digest sha256 de la imagen publicada (vacío si push='false').
+    value: ${{ steps.push.outputs.digest }}
+  image-ref-digest:
+    description: Referencia inmutable image@sha256:... (vacío si push='false').
+    value: ${{ steps.push.outputs.ref }}
+runs:
+  using: composite
+  steps:
+    - name: Compute image reference
+      id: meta
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        tag="${TAG:-sha-${GITHUB_SHA::7}}"
+        if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then echo "::error::tag inválido: '$tag'"; exit 1; fi
+        if [[ -z "$IMAGE" || "$IMAGE" =~ [[:space:]] || "${IMAGE##*/}" == *:* ]]; then echo "::error::image inválida (sin tag): '$IMAGE'"; exit 1; fi
+        echo "ref=${IMAGE}:${tag}" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: Build image (local)
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: ${{ inputs.context }}
+        file: ${{ inputs.dockerfile }}
+        tags: ${{ steps.meta.outputs.ref }}
+        load: true
+        push: false
+        provenance: false
+
+    # Nota: no se referencia ./actions/trivy-scan porque en una composite action "./" se resuelve
+    # contra el workspace del consumidor, no contra este repositorio.
+    - name: Set up Trivy
+      if: ${{ inputs.scan-image == 'true' }}
+      uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+      with:
+        version: ${{ inputs.trivy-version }}
+        cache: true
+
+    - name: Scan image
+      if: ${{ inputs.scan-image == 'true' }}
+      shell: bash
+      env:
+        REF: ${{ steps.meta.outputs.ref }}
+        SEVERITY: ${{ inputs.severity }}
+        IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        set -euo pipefail
+        json="${RUNNER_TEMP}/trivy-image.json"
+        args=(--scanners vuln,secret --severity "$SEVERITY" --exit-code 0 --no-progress)
+        if [[ "$IGNORE_UNFIXED" == "true" ]]; then args+=(--ignore-unfixed); fi
+        trivy image "${args[@]}" --format json --output "$json" "$REF"
+        trivy convert --format table "$json"
+        count="$(jq '[.Results[]? | ((.Vulnerabilities // [])[]), ((.Secrets // [])[])] | length' "$json")"
+        if [[ "$FAIL_ON_FINDINGS" == "true" ]] && (( count > 0 )); then
+          echo "::error::La imagen tiene ${count} hallazgo(s); no se publicará."
+          exit 1
+        fi
+
+    - name: Registry login
+      if: ${{ inputs.push == 'true' && inputs.registry != '' }}
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ${{ inputs.registry }}
+        username: ${{ inputs.registry-username }}
+        password: ${{ inputs.registry-password }}
+
+    - name: Push image
+      id: push
+      if: ${{ inputs.push == 'true' }}
+      shell: bash
+      env:
+        REF: ${{ steps.meta.outputs.ref }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        docker push "$REF"
+        ref="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REF" | grep -F "${IMAGE}@" | head -n1)"
+        if [[ -z "$ref" ]]; then echo "::error::No se pudo resolver el digest de ${REF}"; exit 1; fi
+        { echo "ref=${ref}"; echo "digest=${ref#*@}"; } >> "$GITHUB_OUTPUT"

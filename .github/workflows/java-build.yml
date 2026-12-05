@@ -1,0 +1,145 @@
+# Reusable workflow: compila y prueba un proyecto Java/Maven.
+# Contrato documentado en docs/reusable-workflows.md#java-build
+name: Java Build
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: Versión de Java (actions/setup-java).
+        type: string
+        required: false
+        default: '21'
+      java-distribution:
+        description: Distribución del JDK (temurin, zulu, corretto, ...).
+        type: string
+        required: false
+        default: temurin
+      maven-version:
+        description: Versión exacta de Maven (X.Y.Z). Vacío usa el Maven preinstalado del runner.
+        type: string
+        required: false
+        default: ''
+      working-directory:
+        description: Directorio que contiene el pom.xml.
+        type: string
+        required: false
+        default: '.'
+      maven-goals:
+        description: Goals de Maven a ejecutar.
+        type: string
+        required: false
+        default: verify
+      maven-args:
+        description: Argumentos adicionales para Maven (por ejemplo -Pci -DskipITs).
+        type: string
+        required: false
+        default: ''
+      test-coverage:
+        description: Publica el reporte JaCoCo (target/site/jacoco) como artefacto.
+        type: boolean
+        required: false
+        default: true
+      artifact-prefix:
+        description: Prefijo de los artefactos publicados (debe ser único por ejecución).
+        type: string
+        required: false
+        default: java
+      artifact-retention-days:
+        description: Días de retención de los artefactos.
+        type: number
+        required: false
+        default: 7
+    outputs:
+      project-version:
+        description: Valor de project.version del pom.xml.
+        value: ${{ jobs.build.outputs.project-version }}
+      test-results-artifact:
+        description: Nombre del artefacto con los reportes de Surefire.
+        value: ${{ jobs.build.outputs.test-results-artifact }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: Maven build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      project-version: ${{ steps.meta.outputs.project-version }}
+      test-results-artifact: ${{ inputs.artifact-prefix }}-test-results
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: ${{ inputs.java-version }}
+          distribution: ${{ inputs.java-distribution }}
+          cache: maven
+
+      - name: Install Maven ${{ inputs.maven-version }}
+        if: ${{ inputs.maven-version != '' }}
+        working-directory: ${{ runner.temp }}
+        env:
+          MAVEN_VERSION: ${{ inputs.maven-version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$MAVEN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::maven-version debe tener formato X.Y.Z (recibido: '$MAVEN_VERSION')"
+            exit 1
+          fi
+          base="https://archive.apache.org/dist/maven/maven-${MAVEN_VERSION%%.*}/${MAVEN_VERSION}/binaries"
+          file="apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+          curl -fsSL --retry 3 "${base}/${file}" -o "${file}"
+          curl -fsSL --retry 3 "${base}/${file}.sha512" -o "${file}.sha512"
+          echo "$(cut -d' ' -f1 "${file}.sha512")  ${file}" | sha512sum -c -
+          tar -xzf "${file}"
+          echo "${RUNNER_TEMP}/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test
+        env:
+          MAVEN_GOALS: ${{ inputs.maven-goals }}
+          MAVEN_EXTRA_ARGS: ${{ inputs.maven-args }}
+        run: |
+          set -euo pipefail
+          mvn --version
+          # Separación de palabras intencional: goals y args son listas.
+          # shellcheck disable=SC2086
+          mvn -B -ntp $MAVEN_EXTRA_ARGS $MAVEN_GOALS
+
+      - name: Resolve project version
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(mvn -B -ntp -q help:evaluate -Dexpression=project.version -DforceStdout)"
+          echo "project-version=${version}" >> "$GITHUB_OUTPUT"
+          echo "### Java build" >> "$GITHUB_STEP_SUMMARY"
+          echo "Versión del proyecto: \`${version}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-test-results
+          path: ${{ inputs.working-directory }}/target/surefire-reports/
+          if-no-files-found: warn
+          retention-days: ${{ inputs.artifact-retention-days }}
+
+      - name: Upload coverage report
+        if: ${{ inputs.test-coverage }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-coverage
+          path: ${{ inputs.working-directory }}/target/site/jacoco/
+          if-no-files-found: warn
+          retention-days: ${{ inputs.artifact-retention-days }}

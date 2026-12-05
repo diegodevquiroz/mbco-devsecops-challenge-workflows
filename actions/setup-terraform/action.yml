@@ -1,0 +1,44 @@
+name: Setup Terraform Environment
+description: Instala una versión exacta de Terraform y, opcionalmente, ejecuta fmt -check y validate (sin backend).
+inputs:
+  terraform-version:
+    description: Versión exacta de Terraform.
+    required: false
+    default: 1.17.2
+  working-directory:
+    description: Directorio del módulo Terraform para las validaciones.
+    required: false
+    default: '.'
+  validate:
+    description: Ejecuta terraform fmt -check, init -backend=false y validate ('true' | 'false').
+    required: false
+    default: 'true'
+outputs:
+  terraform-version:
+    description: Versión de Terraform instalada.
+    value: ${{ steps.version.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Set up Terraform
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false
+
+    - name: Report version
+      id: version
+      shell: bash
+      run: echo "version=$(terraform version -json | jq -r .terraform_version)" >> "$GITHUB_OUTPUT"
+
+    - name: Terraform fmt and validate
+      if: ${{ inputs.validate == 'true' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TF_IN_AUTOMATION: 'true'
+      run: |
+        set -euo pipefail
+        terraform fmt -check -recursive -diff
+        terraform init -backend=false -input=false
+        terraform validate -no-color

@@ -1,0 +1,242 @@
+# Reusable workflow: despliega una imagen en AKS autenticando con OIDC (sin client secret).
+# Modo manifiestos (manifests-path) o modo generado (Deployment mínimo endurecido).
+# Contrato documentado en docs/reusable-workflows.md#deploy-aks
+name: Deploy to AKS
+
+on:
+  workflow_call:
+    inputs:
+      aks-cluster-name:
+        description: Nombre del clúster AKS.
+        type: string
+        required: true
+      aks-resource-group:
+        description: Resource group del clúster AKS.
+        type: string
+        required: true
+      image:
+        description: Referencia completa de la imagen. Preferir registry/name@sha256:... (inmutable).
+        type: string
+        required: true
+      namespace:
+        description: Namespace de Kubernetes.
+        type: string
+        required: true
+      deployment-name:
+        description: Nombre del Deployment.
+        type: string
+        required: false
+        default: app-deployment
+      container-name:
+        description: Nombre del contenedor dentro del Deployment.
+        type: string
+        required: false
+        default: app
+      container-port:
+        description: Puerto del contenedor (modo generado).
+        type: number
+        required: false
+        default: 8080
+      replicas:
+        description: Réplicas (modo generado).
+        type: number
+        required: false
+        default: 1
+      manifests-path:
+        description: Directorio o archivo de manifiestos del repo consumidor. Vacío usa el modo generado.
+        type: string
+        required: false
+        default: ''
+      create-namespace:
+        description: Crea el namespace si no existe.
+        type: boolean
+        required: false
+        default: true
+      environment:
+        description: GitHub Environment del job (aprobaciones). Vacío = sin environment.
+        type: string
+        required: false
+        default: ''
+      timeout-seconds:
+        description: Timeout del rollout en segundos.
+        type: number
+        required: false
+        default: 300
+      rollback-on-failure:
+        description: Ejecuta kubectl rollout undo si el rollout falla.
+        type: boolean
+        required: false
+        default: true
+      use-kubelogin:
+        description: Usa kubelogin (clústeres con Entra ID / Azure RBAC y cuentas locales deshabilitadas).
+        type: boolean
+        required: false
+        default: false
+      kubectl-version:
+        description: Versión de kubectl.
+        type: string
+        required: false
+        default: v1.37.3
+    secrets:
+      AZURE_CLIENT_ID:
+        description: Client ID de la identidad federada.
+        required: true
+      AZURE_TENANT_ID:
+        description: Tenant ID de Entra ID.
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        description: Suscripción del clúster.
+        required: true
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.deployment-name }} to ${{ inputs.namespace }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      NAMESPACE: ${{ inputs.namespace }}
+      DEPLOYMENT: ${{ inputs.deployment-name }}
+      CONTAINER: ${{ inputs.container-name }}
+      IMAGE: ${{ inputs.image }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          dns='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+          for pair in "namespace:$NAMESPACE" "deployment-name:$DEPLOYMENT" "container-name:$CONTAINER"; do
+            if [[ ! "${pair#*:}" =~ $dns ]]; then echo "::error::${pair%%:*} no es un nombre DNS-1123 válido: '${pair#*:}'"; exit 1; fi
+          done
+          if [[ -z "$IMAGE" || "$IMAGE" =~ [[:space:]] ]]; then echo "::error::image inválida"; exit 1; fi
+          [[ "$IMAGE" == *@sha256:* ]] || echo "::warning::Se recomienda desplegar por digest (registry/name@sha256:...)."
+
+      - name: Checkout
+        if: ${{ inputs.manifests-path != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Azure login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: ${{ inputs.kubectl-version }}
+
+      - name: Set up kubelogin
+        if: ${{ inputs.use-kubelogin }}
+        uses: azure/use-kubelogin@0ce7c36141aa27d4934872cf00b0120804c98a29 # v1.3
+
+      - name: Set AKS context
+        uses: azure/aks-set-context@883bdc8d8d1d0fd87e66cc4ba6f0b618f9eb5281 # v5.0.1
+        with:
+          cluster-name: ${{ inputs.aks-cluster-name }}
+          resource-group: ${{ inputs.aks-resource-group }}
+          use-kubelogin: ${{ inputs.use-kubelogin }}
+
+      - name: Ensure namespace
+        if: ${{ inputs.create-namespace }}
+        run: kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply manifests
+        if: ${{ inputs.manifests-path != '' }}
+        env:
+          MANIFESTS: ${{ inputs.manifests-path }}
+        run: |
+          set -euo pipefail
+          if [[ -f "$MANIFESTS/kustomization.yaml" || -f "$MANIFESTS/kustomization.yml" ]]; then
+            kubectl apply -n "$NAMESPACE" -k "$MANIFESTS"
+          else
+            kubectl apply -n "$NAMESPACE" -f "$MANIFESTS"
+          fi
+          kubectl set image -n "$NAMESPACE" "deployment/$DEPLOYMENT" "$CONTAINER=$IMAGE"
+
+      - name: Apply generated deployment
+        if: ${{ inputs.manifests-path == '' }}
+        env:
+          PORT: ${{ inputs.container-port }}
+          REPLICAS: ${{ inputs.replicas }}
+        run: |
+          set -euo pipefail
+          kubectl apply -f - <<MANIFEST
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: ${DEPLOYMENT}
+            namespace: ${NAMESPACE}
+            labels:
+              app: ${DEPLOYMENT}
+              app.kubernetes.io/managed-by: github-actions
+          spec:
+            replicas: ${REPLICAS}
+            selector:
+              matchLabels:
+                app: ${DEPLOYMENT}
+            template:
+              metadata:
+                labels:
+                  app: ${DEPLOYMENT}
+              spec:
+                automountServiceAccountToken: false
+                securityContext:
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: ${CONTAINER}
+                    image: ${IMAGE}
+                    ports:
+                      - containerPort: ${PORT}
+                    resources:
+                      requests:
+                        cpu: 100m
+                        memory: 256Mi
+                      limits:
+                        memory: 512Mi
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop: ["ALL"]
+          MANIFEST
+
+      - name: Wait for rollout
+        env:
+          TIMEOUT: ${{ inputs.timeout-seconds }}
+        run: kubectl rollout status -n "$NAMESPACE" "deployment/$DEPLOYMENT" --timeout="${TIMEOUT}s"
+
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        run: |
+          kubectl describe deployment -n "$NAMESPACE" "$DEPLOYMENT" || true
+          kubectl get pods -n "$NAMESPACE" -l "app=$DEPLOYMENT" -o wide || true
+          kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp | tail -n 30 || true
+          kubectl logs -n "$NAMESPACE" "deployment/$DEPLOYMENT" --all-containers --tail=100 || true
+
+      - name: Roll back on failure
+        if: ${{ failure() && inputs.rollback-on-failure }}
+        run: |
+          if kubectl rollout undo -n "$NAMESPACE" "deployment/$DEPLOYMENT"; then
+            echo "::warning::Rollout fallido; se revirtió a la revisión anterior."
+          else
+            echo "::warning::No hay revisión anterior a la que revertir (posible primer despliegue)."
+          fi
+
+      - name: Summary
+        run: |
+          {
+            echo "### Deploy to AKS"
+            echo "- Deployment: \`${NAMESPACE}/${DEPLOYMENT}\`"
+            echo "- Imagen: \`${IMAGE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

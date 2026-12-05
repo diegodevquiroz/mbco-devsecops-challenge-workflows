@@ -1,0 +1,133 @@
+# Reusable workflow (orquestador): despliegue en AKS + validación post-despliegue.
+# Contrato documentado en docs/reusable-workflows.md#deploy-validate
+name: Deploy and Validate
+
+on:
+  workflow_call:
+    inputs:
+      aks-cluster-name:
+        description: Nombre del clúster AKS.
+        type: string
+        required: true
+      aks-resource-group:
+        description: Resource group del clúster AKS.
+        type: string
+        required: true
+      image:
+        description: Imagen a desplegar; preferir registry/name@sha256:...
+        type: string
+        required: true
+      namespace:
+        description: Namespace de Kubernetes.
+        type: string
+        required: true
+      deployment-name:
+        description: Nombre del Deployment.
+        type: string
+        required: false
+        default: app-deployment
+      container-name:
+        description: Nombre del contenedor.
+        type: string
+        required: false
+        default: app
+      container-port:
+        description: Puerto del contenedor.
+        type: number
+        required: false
+        default: 8080
+      replicas:
+        description: Réplicas (modo generado).
+        type: number
+        required: false
+        default: 1
+      manifests-path:
+        description: Manifiestos del repo consumidor. Vacío = Deployment generado.
+        type: string
+        required: false
+        default: ''
+      environment:
+        description: GitHub Environment del despliegue (aprobaciones). Vacío = sin environment.
+        type: string
+        required: false
+        default: ''
+      health-check-path:
+        description: Ruta HTTP verificada vía port-forward (ej. /health). Vacío = omitir.
+        type: string
+        required: false
+        default: ''
+      health-check-url:
+        description: URL pública opcional a verificar. Vacío = omitir.
+        type: string
+        required: false
+        default: ''
+      timeout-seconds:
+        description: Timeout de rollout y verificaciones.
+        type: number
+        required: false
+        default: 300
+      use-kubelogin:
+        description: Usa kubelogin (Entra ID / Azure RBAC).
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+    outputs:
+      ready-replicas:
+        description: Réplicas listas tras la validación.
+        value: ${{ jobs.validate.outputs.ready-replicas }}
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-aks.yml
+    with:
+      aks-cluster-name: ${{ inputs.aks-cluster-name }}
+      aks-resource-group: ${{ inputs.aks-resource-group }}
+      image: ${{ inputs.image }}
+      namespace: ${{ inputs.namespace }}
+      deployment-name: ${{ inputs.deployment-name }}
+      container-name: ${{ inputs.container-name }}
+      container-port: ${{ inputs.container-port }}
+      replicas: ${{ inputs.replicas }}
+      manifests-path: ${{ inputs.manifests-path }}
+      environment: ${{ inputs.environment }}
+      timeout-seconds: ${{ inputs.timeout-seconds }}
+      use-kubelogin: ${{ inputs.use-kubelogin }}
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+  validate:
+    name: Validate
+    needs: deploy
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/validate-deployment.yml
+    with:
+      aks-cluster-name: ${{ inputs.aks-cluster-name }}
+      aks-resource-group: ${{ inputs.aks-resource-group }}
+      namespace: ${{ inputs.namespace }}
+      deployment-name: ${{ inputs.deployment-name }}
+      container-port: ${{ inputs.container-port }}
+      health-check-path: ${{ inputs.health-check-path }}
+      health-check-url: ${{ inputs.health-check-url }}
+      timeout-seconds: ${{ inputs.timeout-seconds }}
+      use-kubelogin: ${{ inputs.use-kubelogin }}
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}

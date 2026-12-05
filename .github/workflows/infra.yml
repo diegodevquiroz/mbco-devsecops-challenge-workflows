@@ -1,0 +1,116 @@
+# Reusable workflow (orquestador): IaC scan -> terraform plan -> terraform apply (opt-in y con gate).
+# apply=false por defecto (secure by default): el consumidor decide cuándo aplicar (p. ej. solo push a main).
+# Contrato documentado en docs/reusable-workflows.md#infra
+name: Infrastructure
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directorio raíz del módulo Terraform.
+        type: string
+        required: true
+      terraform-version:
+        description: Versión exacta de Terraform.
+        type: string
+        required: false
+        default: 1.17.2
+      backend-config:
+        description: Configuración parcial del backend (key=value por línea).
+        type: string
+        required: false
+        default: ''
+      var-file:
+        description: Archivo .tfvars relativo a working-directory.
+        type: string
+        required: false
+        default: ''
+      scan-iac:
+        description: Ejecuta Checkov antes del plan.
+        type: boolean
+        required: false
+        default: true
+      checkov-skip-checks:
+        description: Checks de Checkov a omitir (coma). Documente cada excepción.
+        type: string
+        required: false
+        default: ''
+      fail-on-iac-findings:
+        description: Bloquea el plan si Checkov reporta fallos.
+        type: boolean
+        required: false
+        default: true
+      apply:
+        description: Aplica el plan si contiene cambios. Por defecto false.
+        type: boolean
+        required: false
+        default: false
+      environment:
+        description: GitHub Environment del apply (aprobaciones). Vacío = sin environment.
+        type: string
+        required: false
+        default: ''
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        required: true
+    outputs:
+      has-changes:
+        description: "'true' si el plan contiene cambios."
+        value: ${{ jobs.plan.outputs.has-changes }}
+
+permissions: {}
+
+jobs:
+  iac-scan:
+    name: IaC scan
+    if: ${{ inputs.scan-iac }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/security-scan.yml
+    with:
+      scan-filesystem: false
+      scan-iac: true
+      iac-directory: ${{ inputs.working-directory }}
+      checkov-skip-checks: ${{ inputs.checkov-skip-checks }}
+      fail-on-findings: ${{ inputs.fail-on-iac-findings }}
+      artifact-prefix: iac
+
+  plan:
+    name: Plan
+    needs: iac-scan
+    if: ${{ !failure() && !cancelled() }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/terraform-plan.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      terraform-version: ${{ inputs.terraform-version }}
+      backend-config: ${{ inputs.backend-config }}
+      var-file: ${{ inputs.var-file }}
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+  apply:
+    name: Apply
+    needs: plan
+    if: ${{ !failure() && !cancelled() && inputs.apply && needs.plan.result == 'success' && needs.plan.outputs.has-changes == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/terraform-apply.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      terraform-version: ${{ inputs.terraform-version }}
+      backend-config: ${{ inputs.backend-config }}
+      environment: ${{ inputs.environment }}
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}

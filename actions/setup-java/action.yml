@@ -1,0 +1,65 @@
+name: Setup Java Environment
+description: Instala un JDK con caché de dependencias Maven y, opcionalmente, una versión exacta de Maven verificada por SHA-512.
+inputs:
+  java-version:
+    description: Versión de Java.
+    required: false
+    default: '21'
+  java-distribution:
+    description: Distribución del JDK.
+    required: false
+    default: temurin
+  maven-version:
+    description: Versión exacta de Maven (X.Y.Z). Vacío = Maven preinstalado del runner.
+    required: false
+    default: ''
+  cache-dependencies:
+    description: Habilita la caché de ~/.m2 ('true' | 'false').
+    required: false
+    default: 'true'
+outputs:
+  java-version:
+    description: Versión de Java instalada.
+    value: ${{ steps.setup-java.outputs.version }}
+  maven-version:
+    description: Versión de Maven disponible en el PATH.
+    value: ${{ steps.maven.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Set up JDK
+      id: setup-java
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        java-version: ${{ inputs.java-version }}
+        distribution: ${{ inputs.java-distribution }}
+        cache: ${{ inputs.cache-dependencies == 'true' && 'maven' || '' }}
+
+    - name: Install Maven
+      if: ${{ inputs.maven-version != '' }}
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        MAVEN_VERSION: ${{ inputs.maven-version }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$MAVEN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::maven-version debe tener formato X.Y.Z (recibido: '$MAVEN_VERSION')"
+          exit 1
+        fi
+        base="https://archive.apache.org/dist/maven/maven-${MAVEN_VERSION%%.*}/${MAVEN_VERSION}/binaries"
+        file="apache-maven-${MAVEN_VERSION}-bin.tar.gz"
+        curl -fsSL --retry 3 "${base}/${file}" -o "${file}"
+        curl -fsSL --retry 3 "${base}/${file}.sha512" -o "${file}.sha512"
+        echo "$(cut -d' ' -f1 "${file}.sha512")  ${file}" | sha512sum -c -
+        tar -xzf "${file}"
+        echo "${RUNNER_TEMP}/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+
+    - name: Report Maven version
+      id: maven
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(mvn -v | head -n1 | awk '{print $3}')"
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "Maven ${version}"

@@ -1,0 +1,268 @@
+# Reusable workflow: construye una imagen, la escanea y SOLO si pasa la política la publica.
+# Flujo: build (local) -> Trivy + SBOM -> gate -> login -> push -> digest.
+# Contrato documentado en docs/reusable-workflows.md#docker-build-push
+name: Docker Build and Push
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: Repositorio de la imagen dentro del registry, sin registry ni tag (ej. team/app).
+        type: string
+        required: true
+      registry-url:
+        description: Login server del registry (ej. myacr.azurecr.io).
+        type: string
+        required: true
+      image-tag:
+        description: Tag de la imagen. Vacío usa sha-<7 caracteres del commit>.
+        type: string
+        required: false
+        default: ''
+      working-directory:
+        description: Contexto de build de Docker.
+        type: string
+        required: false
+        default: '.'
+      dockerfile:
+        description: Ruta del Dockerfile relativa a working-directory.
+        type: string
+        required: false
+        default: Dockerfile
+      build-args:
+        description: Build args, uno por línea (KEY=VALUE). No usar para secretos.
+        type: string
+        required: false
+        default: ''
+      push:
+        description: Publica la imagen si pasa los controles. false = solo build y escaneo.
+        type: boolean
+        required: false
+        default: true
+      auth-method:
+        description: "Autenticación al registry: azure-oidc (ACR vía Workload Identity Federation) o credentials."
+        type: string
+        required: false
+        default: azure-oidc
+      scan-image:
+        description: Escanea la imagen con Trivy antes de publicarla.
+        type: boolean
+        required: false
+        default: true
+      severity:
+        description: Severidades que se reportan y bloquean.
+        type: string
+        required: false
+        default: CRITICAL,HIGH
+      ignore-unfixed:
+        description: Ignora vulnerabilidades sin versión corregida disponible.
+        type: boolean
+        required: false
+        default: true
+      fail-on-findings:
+        description: Bloquea el push si hay hallazgos.
+        type: boolean
+        required: false
+        default: true
+      generate-sbom:
+        description: Genera un SBOM CycloneDX de la imagen como artefacto.
+        type: boolean
+        required: false
+        default: true
+      trivy-version:
+        description: Versión de Trivy.
+        type: string
+        required: false
+        default: v0.76.2
+      artifact-prefix:
+        description: Prefijo del artefacto de reportes (debe ser único por ejecución).
+        type: string
+        required: false
+        default: image
+    secrets:
+      AZURE_CLIENT_ID:
+        description: Client ID de la identidad federada (auth-method=azure-oidc).
+        required: false
+      AZURE_TENANT_ID:
+        description: Tenant ID de Entra ID (auth-method=azure-oidc).
+        required: false
+      AZURE_SUBSCRIPTION_ID:
+        description: Suscripción que contiene el ACR (auth-method=azure-oidc).
+        required: false
+      REGISTRY_USERNAME:
+        description: Usuario del registry (auth-method=credentials).
+        required: false
+      REGISTRY_PASSWORD:
+        description: Password o token del registry (auth-method=credentials).
+        required: false
+    outputs:
+      image:
+        description: Referencia completa por tag (registry/name:tag).
+        value: ${{ jobs.build.outputs.image }}
+      image-digest:
+        description: Digest sha256 de la imagen publicada (vacío si push=false).
+        value: ${{ jobs.build.outputs.image-digest }}
+      image-ref-digest:
+        description: Referencia inmutable registry/name@sha256:... (vacío si push=false). Úsela para desplegar.
+        value: ${{ jobs.build.outputs.image-ref-digest }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build, scan and push image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      image-digest: ${{ steps.push.outputs.digest }}
+      image-ref-digest: ${{ steps.push.outputs.ref }}
+    env:
+      REPORT_DIR: ${{ github.workspace }}/.image-reports
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs and compute image reference
+        id: meta
+        env:
+          REGISTRY: ${{ inputs.registry-url }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          IMAGE_TAG: ${{ inputs.image-tag }}
+          AUTH_METHOD: ${{ inputs.auth-method }}
+          PUSH: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+          case "$AUTH_METHOD" in
+            azure-oidc|credentials) ;;
+            *) echo "::error::auth-method inválido: '$AUTH_METHOD' (azure-oidc | credentials)"; exit 1 ;;
+          esac
+          REGISTRY="${REGISTRY%/}"
+          name="${IMAGE_NAME#"${REGISTRY}/"}"   # tolera image-name con el registry incluido
+          if [[ ! "$name" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]]; then
+            echo "::error::image-name inválido: '$IMAGE_NAME' (sin tag, minúsculas)"; exit 1
+          fi
+          tag="${IMAGE_TAG:-sha-${GITHUB_SHA::7}}"
+          if [[ ! "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::image-tag inválido: '$tag'"; exit 1
+          fi
+          mkdir -p "$REPORT_DIR"
+          {
+            echo "registry=${REGISTRY}"
+            echo "repository=${REGISTRY}/${name}"
+            echo "image=${REGISTRY}/${name}:${tag}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Imagen: ${REGISTRY}/${name}:${tag} (push=${PUSH}, auth=${AUTH_METHOD})"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (local, not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.working-directory }}
+          file: ${{ inputs.working-directory }}/${{ inputs.dockerfile }}
+          build-args: ${{ inputs.build-args }}
+          tags: ${{ steps.meta.outputs.image }}
+          load: true
+          push: false
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Set up Trivy
+        if: ${{ inputs.scan-image || inputs.generate-sbom }}
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ inputs.trivy-version }}
+          cache: true
+
+      - name: Trivy image scan
+        id: scan
+        if: ${{ inputs.scan-image }}
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          SEVERITY: ${{ inputs.severity }}
+          IGNORE_UNFIXED: ${{ inputs.ignore-unfixed }}
+        run: |
+          set -euo pipefail
+          args=(--scanners vuln,secret --severity "$SEVERITY" --exit-code 0 --no-progress)
+          if [[ "$IGNORE_UNFIXED" == "true" ]]; then args+=(--ignore-unfixed); fi
+          trivy image "${args[@]}" --format json --output "$REPORT_DIR/trivy-image.json" "$IMAGE"
+          trivy convert --format table "$REPORT_DIR/trivy-image.json"
+          trivy convert --format sarif --output "$REPORT_DIR/trivy-image.sarif" "$REPORT_DIR/trivy-image.json"
+          count="$(jq '[.Results[]? | ((.Vulnerabilities // [])[]), ((.Secrets // [])[])] | length' "$REPORT_DIR/trivy-image.json")"
+          echo "findings=${count}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SBOM (CycloneDX)
+        if: ${{ inputs.generate-sbom }}
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: trivy image --no-progress --format cyclonedx --output "$REPORT_DIR/sbom.cdx.json" "$IMAGE"
+
+      - name: Upload image reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-reports
+          path: .image-reports/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Enforce vulnerability policy
+        env:
+          FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+          FINDINGS: ${{ steps.scan.outputs.findings || '0' }}
+          SCAN_IMAGE: ${{ inputs.scan-image }}
+        run: |
+          echo "### Image scan" >> "$GITHUB_STEP_SUMMARY"
+          echo "Trivy: ${FINDINGS} hallazgo(s) (scan-image=${SCAN_IMAGE})" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$FAIL_ON_FINDINGS" == "true" ]] && (( FINDINGS > 0 )); then
+            echo "::error::La imagen no cumple la política de vulnerabilidades; no se publicará."
+            exit 1
+          fi
+
+      - name: Azure login (OIDC)
+        if: ${{ inputs.push && inputs.auth-method == 'azure-oidc' }}
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: ACR login
+        if: ${{ inputs.push && inputs.auth-method == 'azure-oidc' }}
+        env:
+          REGISTRY: ${{ steps.meta.outputs.registry }}
+        run: az acr login --name "${REGISTRY%%.*}"
+
+      - name: Registry login (credentials)
+        if: ${{ inputs.push && inputs.auth-method == 'credentials' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ steps.meta.outputs.registry }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Push image
+        id: push
+        if: ${{ inputs.push }}
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          REPOSITORY: ${{ steps.meta.outputs.repository }}
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE"
+          ref="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" | grep -F "${REPOSITORY}@" | head -n1)"
+          if [[ -z "$ref" ]]; then echo "::error::No se pudo resolver el digest de ${IMAGE}"; exit 1; fi
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+          echo "Publicada: \`${ref}\`" >> "$GITHUB_STEP_SUMMARY"
