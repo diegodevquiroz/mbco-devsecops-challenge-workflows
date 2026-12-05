@@ -33,6 +33,7 @@ inputs:
     required: false
     default: '3.4.14'
 
+
 runs:
   using: composite
   steps:
@@ -40,7 +41,6 @@ runs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.12'
-
     - name: Run Checkov
       id: checkov
       shell: bash
@@ -52,29 +52,107 @@ runs:
         SKIP_CHECKS: ${{ inputs.skip-checks }}
         CHECKOV_VERSION: ${{ inputs.checkov-version }}
         REPORT_DIR: ${{ github.workspace }}/.iac-reports
+        WORK_DIR: ${{ github.workspace }}/checkov-work
       run: |
         set -Eeuo pipefail
 
-        python -m pip install --quiet --disable-pip-version-check \
+        # --------------------------------------------------------
+        # Helpers
+        # --------------------------------------------------------
+
+        log() {
+          printf '%s\n' "$*" >&2
+        }
+
+        fail() {
+          log "::error::$*"
+          exit 1
+        }
+
+        resolve_path() {
+          local path="$1"
+
+          if [[ "$path" == /* ]]; then
+            printf '%s\n' "$path"
+          else
+            printf '%s\n' "${GITHUB_WORKSPACE}/${path}"
+          fi
+        }
+
+        # --------------------------------------------------------
+        # Initialization
+        # --------------------------------------------------------
+
+        log "============================================"
+        log " DevSecOps - Checkov IaC Security Scan"
+        log "============================================"
+
+        mkdir -p "$REPORT_DIR" "$REPORT_DIR/logs" "$WORK_DIR"
+
+        # Keep an artifact available even if installation or scanning fails.
+        printf 'Checkov execution started.\n' > "$REPORT_DIR/EXECUTION.txt"
+
+        python -m pip install \
+          --quiet \
+          --disable-pip-version-check \
           "checkov==${CHECKOV_VERSION}"
 
-        mkdir -p "$REPORT_DIR"
+        checkov --version
+
+        # Validate dependencies.
+        for dependency in jq; do
+          command -v "$dependency" >/dev/null 2>&1 ||
+            fail "Required dependency not installed: $dependency"
+        done
+
+        if [[ -n "$HELM_CHART" ]]; then
+          command -v helm >/dev/null 2>&1 ||
+            fail "Helm is required when helm-chart is configured."
+        fi
+
+        DIRECTORY="$(resolve_path "$DIRECTORY")"
+
+        # --------------------------------------------------------
+        # Generic Checkov scan
+        #
+        # Arguments:
+        #   1. Target path
+        #   2. Framework
+        #   3. Report name
+        #   4. Target type: directory | file
+        #
+        # stdout: only numeric failed count
+        # stderr: logs
+        # --------------------------------------------------------
 
         scan() {
-          local directory="$1"
+          local target="$1"
           local framework="$2"
           local report_name="$3"
-          local output_dir="$REPORT_DIR/$report_name"
+          local target_type="${4:-directory}"
 
-          if [[ ! -d "$directory" ]]; then
-            echo "::error::Scan directory does not exist: $directory"
-            return 1
-          fi
+          local output_dir="$REPORT_DIR/$report_name"
+          local log_file="$REPORT_DIR/logs/${report_name}.log"
+          local json_file="$output_dir/results_json.json"
 
           mkdir -p "$output_dir"
 
+          if [[ "$target_type" == "file" ]]; then
+            [[ -s "$target" ]] ||
+              fail "Scan file does not exist or is empty: $target"
+          else
+            [[ -d "$target" ]] ||
+              fail "Scan directory does not exist: $target"
+          fi
+
+          log ""
+          log "================================================"
+          log "Checkov scan: $report_name"
+          log "Target: $target"
+          log "Framework: ${framework:-auto}"
+          log "================================================"
+
           local args=(
-            --directory "$directory"
             --soft-fail
             --compact
             -o cli
@@ -91,87 +169,252 @@ runs:
             args+=(--skip-check "$SKIP_CHECKS")
           fi
 
-          printf 'Scanning directory: %s\n' "$directory" >&2
-          printf 'Framework: %s\n' "${framework:-auto}" >&2
-          printf 'Report directory: %s\n' "$output_dir" >&2
-
-          find "$directory" -maxdepth 2 -type f -print >&2
-
-          checkov "${args[@]}" >&2
-
-          local json_file="$output_dir/results_json.json"
-
-          if [[ ! -s "$json_file" ]]; then
-            echo "::error::Checkov JSON report missing or empty: $json_file" >&2
-            find "$REPORT_DIR" -type f -print >&2
-            return 1
+          if [[ "$target_type" == "file" ]]; then
+            args+=(--file "$target")
+          else
+            args+=(--directory "$target")
           fi
 
-          jq '
+          # Redirect ALL Checkov output to a log file.
+          # This prevents banners and CLI reports from contaminating
+          # the numeric result returned by command substitution.
+
+          if ! checkov "${args[@]}" > "$log_file" 2>&1; then
+            cat "$log_file" >&2
+            fail "Checkov execution failed: $report_name"
+          fi
+
+          cat "$log_file" >&2
+
+          # Validate JSON report.
+          if [[ ! -s "$json_file" ]]; then
+            fail "Checkov JSON report missing or empty: $json_file"
+          fi
+
+          if ! jq empty "$json_file" >/dev/null 2>&1; then
+            fail "Checkov generated invalid JSON: $json_file"
+          fi
+
+          # Extract metrics. Supports object and array report formats.
+          local summary
+
+          summary="$(jq -c '
+            def aggregate(field):
+              if type == "array" then
+                [ .[] | (.summary[field] // 0) ] | add // 0
+              else
+                .summary[field] // 0
+              end;
+
+            {
+              passed: aggregate("passed"),
+              failed: aggregate("failed"),
+              skipped: aggregate("skipped"),
+              parsing_errors: aggregate("parsing_errors"),
+              resource_count: aggregate("resource_count")
+            }
+          ' "$json_file")"
+
+          log "Checkov summary: $summary"
+
+          local resource_count
+          local parsing_errors
+          local failed
+
+          resource_count="$(jq -r '
             if type == "array" then
-              [ .[] | (.summary.failed // 0) ] | add // 0
+              [ .[].summary.resource_count // 0 ] | add // 0
+            else
+              .summary.resource_count // 0
+            end
+          ' "$json_file")"
+
+          parsing_errors="$(jq -r '
+            if type == "array" then
+              [ .[].summary.parsing_errors // 0 ] | add // 0
+            else
+              .summary.parsing_errors // 0
+            end
+          ' "$json_file")"
+
+          failed="$(jq -r '
+            if type == "array" then
+              [ .[].summary.failed // 0 ] | add // 0
             else
               .summary.failed // 0
             end
-          ' "$json_file"
-        }
+          ' "$json_file")"
 
-        failed="$(scan "$DIRECTORY" "$FRAMEWORK" "checkov")"
+          # Validate numeric output before arithmetic.
+          for value in "$resource_count" "$parsing_errors" "$failed"; do
+            [[ "$value" =~ ^[0-9]+$ ]] ||
+              fail "Invalid Checkov metric returned: $value"
+          done
 
-        if [[ -n "$HELM_CHART" ]]; then
-          values=()
-
-          if [[ -n "$HELM_VALUES" ]]; then
-            values=(-f "$HELM_VALUES")
+          # Fail closed: no scanned resources is not a successful scan.
+          if (( resource_count == 0 )); then
+            fail "No resources scanned by Checkov: $report_name"
           fi
 
-          helm_output="$REPORT_DIR/helm"
-          mkdir -p "$helm_output"
+          # Fail closed on parser errors.
+          if (( parsing_errors > 0 )); then
+            fail "Checkov detected ${parsing_errors} parsing error(s): $report_name"
+          fi
+
+          log "Scanned resources: $resource_count"
+          log "Failed checks: $failed"
+
+          # ONLY numeric output goes to stdout.
+          printf '%s\n' "$failed"
+        }
+
+        # ========================================================
+        # TERRAFORM / DIRECTORY SCAN
+        # ========================================================
+
+        terraform_failed=0
+
+        if [[ -n "$DIRECTORY" ]]; then
+          terraform_failed="$(scan "$DIRECTORY" "$FRAMEWORK" "checkov")"
+        fi
+
+        # ========================================================
+        # HELM RENDER
+        # ========================================================
+
+        helm_failed=0
+
+        if [[ -n "$HELM_CHART" ]]; then
+          HELM_CHART="$(resolve_path "$HELM_CHART")"
+
+          [[ -d "$HELM_CHART" ]] ||
+            fail "Helm chart directory not found: $HELM_CHART"
+
+          HELM_RENDER_DIR="$WORK_DIR/helm"
+          HELM_MANIFEST="$HELM_RENDER_DIR/manifests.yaml"
+
+          mkdir -p "$HELM_RENDER_DIR"
+
+          helm_args=()
+
+          if [[ -n "$HELM_VALUES" ]]; then
+            HELM_VALUES="$(resolve_path "$HELM_VALUES")"
+
+            [[ -f "$HELM_VALUES" ]] ||
+              fail "Helm values file not found: $HELM_VALUES"
+
+            helm_args+=(-f "$HELM_VALUES")
+          fi
+
+          log ""
+          log "================================================"
+          log "Helm chart validation"
+          log "================================================"
+
+          helm lint "$HELM_CHART" "${helm_args[@]}"
+
+          log "Rendering Helm templates..."
 
           helm template ci "$HELM_CHART" \
             --namespace iac-scan \
-            "${values[@]}" \
-            > "$helm_output/manifests.yaml"
+            "${helm_args[@]}" \
+            > "$HELM_MANIFEST"
 
-          helm_failed="$(scan "$helm_output" "kubernetes" "checkov-helm")"
+          [[ -s "$HELM_MANIFEST" ]] ||
+            fail "Helm generated an empty manifest."
 
-          failed=$((failed + helm_failed))
+          K8S_RESOURCE_COUNT="$(
+            grep -cE '^kind:[[:space:]]*[^[:space:]]+' \
+              "$HELM_MANIFEST" || true
+          )"
+
+          log "Rendered Kubernetes resources: $K8S_RESOURCE_COUNT"
+
+          if (( K8S_RESOURCE_COUNT == 0 )); then
+            sed -n '1,100p' "$HELM_MANIFEST" >&2
+            fail "No Kubernetes resources found in Helm output."
+          fi
+
+          # Scan the rendered file directly, not the hidden report directory.
+          helm_failed="$(
+            scan "$HELM_MANIFEST" kubernetes checkov-helm file
+          )"
         fi
 
-        echo "failed=${failed}" >> "$GITHUB_OUTPUT"
+        # ========================================================
+        # RESULTS
+        # ========================================================
 
-        echo "Checkov: **${failed}** check(s) fallidos" \
-          >> "$GITHUB_STEP_SUMMARY"
+        for value in "$terraform_failed" "$helm_failed"; do
+          [[ "$value" =~ ^[0-9]+$ ]] ||
+            fail "Invalid scan result: $value"
+        done
 
-        echo "=== Generated reports ==="
-        find "$REPORT_DIR" -type f -print
+        TOTAL_FAILED=$((terraform_failed + helm_failed))
+
+        log ""
+        log "============================================"
+        log " CHECKOV RESULTS"
+        log "============================================"
+        log "Terraform: $terraform_failed"
+        log "Helm:      $helm_failed"
+        log "TOTAL:     $TOTAL_FAILED"
+
+        # GitHub Actions output.
+        echo "failed=${TOTAL_FAILED}" >> "$GITHUB_OUTPUT"
+
+        # Job summary.
+        {
+          echo "## Checkov IaC Security Results"
+          echo ""
+          echo "| Scan | Failed checks |"
+          echo "|---|---:|"
+          echo "| Terraform | ${terraform_failed} |"
+          echo "| Helm / Kubernetes | ${helm_failed} |"
+          echo "| **Total** | **${TOTAL_FAILED}** |"
+          echo ""
+          echo "Reports are available in the \`iac-reports\` artifact."
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        log ""
+        log "Generated reports:"
+        find "$REPORT_DIR" -type f -print >&2
+
+        printf '%s\n' "$TOTAL_FAILED" > "$REPORT_DIR/failed.txt"
 
     - name: Upload IaC reports
       if: ${{ always() }}
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
         name: iac-reports
         path: ${{ github.workspace }}/.iac-reports/
-        if-no-files-found: warn
+        include-hidden-files: true
+        if-no-files-found: error
         retention-days: 30
 
     - name: Enforce IaC policy
-      if: always()
+      if: ${{ always() }}
       shell: bash
       env:
         FAILED: ${{ steps.checkov.outputs.failed }}
+        CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
       run: |
-        set -euo pipefail
+        set -Eeuo pipefail
 
-        if [[ -z "$FAILED" ]]; then
-          echo "::error::No se obtuvo el resultado de Checkov."
+        if [[ "$CHECKOV_OUTCOME" != "success" ]]; then
+          echo "::error::Checkov execution did not complete successfully."
+          exit 1
+        fi
+
+        if [[ ! "$FAILED" =~ ^[0-9]+$ ]]; then
+          echo "::error::Invalid or missing Checkov result."
           exit 1
         fi
 
         if (( FAILED > 0 )); then
-          echo "::error::Checkov: ${FAILED} check(s) fallidos."
-          echo "Revisa el artefacto iac-reports."
+          echo "::error::Checkov: ${FAILED} check(s) failed."
+          echo "Review the iac-reports artifact."
           exit 1
         fi
 
-        echo "Checkov: todas las políticas fueron aprobadas."
+        echo "Checkov: all IaC policies passed."
