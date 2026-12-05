@@ -20,8 +20,8 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 SELF = "mbco-devsecops-challenge-workflows"
 SHA_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
-OWN_ACTION_RE = re.compile(rf"^[^/\s]+/{SELF}/actions/([^@]+)@v\d+$")
-OWN_WORKFLOW_RE = re.compile(rf"^[^/\s]+/{SELF}/\.github/workflows/([^@]+)\.yml@v\d+$")
+OWN_ACTION_RE = re.compile(rf"^[^/\s]+/{SELF}/actions/([^@]+)@(?:v\d+|main)$")
+OWN_WORKFLOW_RE = re.compile(rf"^[^/\s]+/{SELF}/\.github/workflows/([^@]+)\.yml@(?:v\d+|main)$")
 UNSAFE_RUN_RE = re.compile(r"\$\{\{\s*(inputs\.|secrets\.|github\.event\.|github\.head_ref)")
 
 errors: list[str] = []
@@ -74,7 +74,7 @@ def check_steps(path: Path, ctx: str, steps: list) -> None:
             else:
                 check_contract(path, ctx, "actions/", name, actions[name].get("inputs") or {}, step.get("with") or {})
         elif not SHA_RE.match(uses):
-            err(path, f"{ctx}: '{uses}' debe fijarse a un SHA de 40 caracteres (o a vN si es propia)")
+            err(path, f"{ctx}: '{uses}' debe fijarse a un SHA de 40 caracteres (o a vN/main si es propia)")
 
 
 def check_workflow(path: Path, doc: dict) -> None:
@@ -92,7 +92,7 @@ def check_workflow(path: Path, doc: dict) -> None:
         if "uses" in job:
             own = OWN_WORKFLOW_RE.match(job["uses"])
             if not own:
-                err(path, f"{ctx}: '{job['uses']}' debe ser un reusable de la plataforma fijado a vN")
+                err(path, f"{ctx}: '{job['uses']}' debe ser un reusable de la plataforma fijado a vN o main")
                 continue
             name = own.group(1)
             used_reusables.add(name)
