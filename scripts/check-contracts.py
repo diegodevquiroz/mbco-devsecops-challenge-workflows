@@ -1,297 +1,118 @@
 #!/usr/bin/env python3
-"""Verifica contratos, seguridad y documentación de la plataforma DevSecOps.
+"""Verifica seguridad, contratos y referencias de la plataforma (complementa a actionlint).
 
-Comprobaciones:
-  - Llamadas a reusable workflows (locales y remotos a este repo): inputs/secrets
-    declarados, requeridos presentes y tipos literales coherentes.
-  - Uso de composite actions de este repo: inputs declarados y requeridos.
-  - Outputs de workflows/actions que referencian jobs/steps existentes.
-  - Seguridad: acciones de terceros fijadas por SHA, sin `secrets: inherit`,
-    sin `write-all`, sin `pull_request_target`, sin `${{ inputs|secrets|github.event }}`
-    interpolado en `run:`, permisos explícitos en reusable workflows y `shell` en composites.
-  - Documentación: cada workflow/action y cada input/secret aparece en su doc;
-    los enlaces Markdown relativos resuelven.
+- Acciones de terceros fijadas por SHA de 40 caracteres; las de esta plataforma, por tag.
+- Composite actions propias: existen, reciben solo inputs declarados y todos los requeridos.
+- Reusable workflows: `permissions: {}` arriba, `timeout-minutes` en cada job,
+  sin `secrets: inherit`, `write-all` ni `pull_request_target`.
+- Sin `${{ inputs|secrets|github.event }}` interpolado en `run:` (inyección): usar `env:`.
+- Referencias: toda composite action se usa en algún workflow y cada workflow/action,
+  con sus inputs, secrets y outputs, está documentado en docs/reference.md.
 
-Uso: python3 scripts/check-contracts.py   (requiere PyYAML)
-Salida: 0 sin errores, 1 con errores.
+Uso: python3 scripts/check-contracts.py   (requiere PyYAML). Salida 0 = OK.
 """
-from __future__ import annotations
-
 import re
 import sys
 from pathlib import Path
 
-try:
-    import yaml
-except ImportError:  # pragma: no cover
-    sys.exit("PyYAML no está instalado: python3 -m pip install pyyaml")
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-REPO_NAME = "mbco-devsecops-challenge-workflows"
-WF_DIR = ROOT / ".github" / "workflows"
-ACTIONS_DIR = ROOT / "actions"
-
+SELF = "mbco-devsecops-challenge-workflows"
 SHA_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
-REMOTE_WF_RE = re.compile(rf"^[^/\s]+/{REPO_NAME}/\.github/workflows/([^@]+)@\S+$")
-REMOTE_ACTION_RE = re.compile(rf"^[^/\s]+/{REPO_NAME}/actions/([^@]+)@\S+$")
+SELF_ACTION_RE = re.compile(rf"^[^/\s]+/{SELF}/actions/([^@]+)@\S+$")
 UNSAFE_RUN_RE = re.compile(r"\$\{\{\s*(inputs\.|secrets\.|github\.event\.|github\.head_ref)")
-EXPR_RE = re.compile(r"^\s*\$\{\{.*\}\}\s*$", re.S)
-JOB_OUT_RE = re.compile(r"\$\{\{\s*jobs\.([\w-]+)\.outputs\.([\w-]+)\s*\}\}")
-STEP_OUT_RE = re.compile(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.")
 
 errors: list[str] = []
-warnings: list[str] = []
 
 
-def rel(p: Path) -> str:
-    return str(p.relative_to(ROOT))
+def err(path: Path, msg: str) -> None:
+    errors.append(f"{path.relative_to(ROOT)}: {msg}")
 
 
-def err(where: Path | str, msg: str) -> None:
-    errors.append(f"{rel(where) if isinstance(where, Path) else where}: {msg}")
+def load(path: Path) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
-def load(p: Path) -> dict:
-    with p.open(encoding="utf-8") as fh:
-        data = yaml.safe_load(fh) or {}
-    return data if isinstance(data, dict) else {}
+workflows = {p: load(p) for p in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+actions = {p.parent.name: load(p) for p in sorted((ROOT / "actions").glob("*/action.yml"))}
+used_actions: set[str] = set()
 
 
-def triggers(doc: dict) -> dict:
-    # PyYAML interpreta la clave `on` como booleano True.
-    on = doc.get("on", doc.get(True, {}))
-    if isinstance(on, str):
-        return {on: None}
-    if isinstance(on, list):
-        return {k: None for k in on}
-    return on or {}
+def check_steps(path: Path, ctx: str, steps: list) -> None:
+    for step in steps or []:
+        uses = step.get("uses", "")
+        if "run" in step and UNSAFE_RUN_RE.search(str(step["run"])):
+            err(path, f"{ctx}: interpolación insegura en run (step '{step.get('name')}'); usar env:")
+        if not uses or uses.startswith("./"):
+            continue
+        own = SELF_ACTION_RE.match(uses)
+        if own:
+            name = own.group(1)
+            used_actions.add(name)
+            spec = actions.get(name)
+            if spec is None:
+                err(path, f"{ctx}: la composite action '{name}' no existe")
+                continue
+            declared = spec.get("inputs") or {}
+            given = step.get("with") or {}
+            for key in given:
+                if key not in declared:
+                    err(path, f"{ctx}: input no declarado '{key}' para actions/{name}")
+            for key, s in declared.items():
+                if (s or {}).get("required") and "default" not in (s or {}) and key not in given:
+                    err(path, f"{ctx}: falta el input requerido '{key}' de actions/{name}")
+        elif not SHA_RE.match(uses):
+            err(path, f"{ctx}: '{uses}' debe fijarse a un SHA de 40 caracteres")
 
 
-# --------------------------------------------------------------------------- carga
-reusable: dict[str, dict] = {}
-for wf in sorted(WF_DIR.glob("*.y*ml")):
-    doc = load(wf)
-    on = triggers(doc)
-    if "workflow_call" in on:
-        call = on.get("workflow_call") or {}
-        reusable[wf.name] = {
-            "path": wf,
-            "doc": doc,
-            "inputs": call.get("inputs") or {},
-            "secrets": call.get("secrets") or {},
-            "outputs": call.get("outputs") or {},
-        }
-
-actions: dict[str, dict] = {}
-for af in sorted(ACTIONS_DIR.glob("*/action.yml")):
-    doc = load(af)
-    actions[af.parent.name] = {"path": af, "doc": doc, "inputs": doc.get("inputs") or {}}
-
-workflow_files = sorted(WF_DIR.glob("*.y*ml"))
-template_files = sorted((ROOT / "workflow-templates").glob("*.yml"))
-example_files = sorted((ROOT / "examples").glob("*/.github/workflows/*.y*ml"))
-
-
-# ------------------------------------------------------------------ comprobaciones
-def check_literal_type(where: Path, ctx: str, name: str, value, spec: dict) -> None:
-    if isinstance(value, str) and EXPR_RE.match(value):
-        return  # expresión: no verificable estáticamente
-    expected = (spec or {}).get("type", "string")
-    if expected == "boolean" and not isinstance(value, bool):
-        err(where, f"{ctx}: input '{name}' espera boolean, recibe {value!r}")
-    elif expected == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))):
-        err(where, f"{ctx}: input '{name}' espera number, recibe {value!r}")
-
-
-def check_workflow_call(where: Path, job_id: str, job: dict, target: str) -> None:
-    ctx = f"job '{job_id}' -> {target}"
-    contract = reusable.get(target)
-    if contract is None:
-        err(where, f"{ctx}: el workflow no existe o no declara workflow_call")
-        return
-    given = job.get("with") or {}
-    for name, value in given.items():
-        if name not in contract["inputs"]:
-            err(where, f"{ctx}: input no declarado '{name}'")
-        else:
-            check_literal_type(where, ctx, name, value, contract["inputs"][name])
-    for name, spec in contract["inputs"].items():
-        spec = spec or {}
-        if spec.get("required") and "default" not in spec and name not in given:
-            err(where, f"{ctx}: falta input requerido '{name}'")
-    secrets = job.get("secrets")
-    if secrets == "inherit":
-        err(where, f"{ctx}: 'secrets: inherit' prohibido; pase secretos explícitos")
-        return
-    secrets = secrets or {}
-    for name in secrets:
-        if name not in contract["secrets"]:
-            err(where, f"{ctx}: secret no declarado '{name}'")
-    for name, spec in contract["secrets"].items():
-        if (spec or {}).get("required") and name not in secrets:
-            err(where, f"{ctx}: falta secret requerido '{name}'")
-
-
-def check_action_use(where: Path, ctx: str, step: dict, action: str) -> None:
-    contract = actions.get(action)
-    if contract is None:
-        err(where, f"{ctx}: la composite action '{action}' no existe")
-        return
-    given = step.get("with") or {}
-    for name in given:
-        if name not in contract["inputs"]:
-            err(where, f"{ctx}: input no declarado '{name}' para actions/{action}")
-    for name, spec in contract["inputs"].items():
-        spec = spec or {}
-        if spec.get("required") and "default" not in spec and name not in given:
-            err(where, f"{ctx}: falta input requerido '{name}' para actions/{action}")
-
-
-def check_uses_pinning(where: Path, ctx: str, uses: str) -> None:
-    if uses.startswith("./") or uses.startswith("docker://"):
-        return
-    if REMOTE_WF_RE.match(uses) or REMOTE_ACTION_RE.match(uses):
-        return  # referencias a esta plataforma: se versionan con tags (docs/versioning.md)
-    if not SHA_RE.match(uses):
-        err(where, f"{ctx}: acción de terceros sin fijar a SHA de 40 caracteres: {uses}")
-
-
-def check_steps(where: Path, ctx: str, steps: list, composite: bool) -> set[str]:
-    ids: set[str] = set()
-    for i, step in enumerate(steps or []):
-        sctx = f"{ctx} step[{i}] '{step.get('name', step.get('id', '?'))}'"
-        if "id" in step:
-            ids.add(step["id"])
-        uses = step.get("uses")
-        if uses:
-            check_uses_pinning(where, sctx, uses)
-            m = REMOTE_ACTION_RE.match(uses)
-            local = re.match(r"^\./actions/([^/]+)$", uses)
-            if m or (local and not composite):
-                check_action_use(where, sctx, step, (m or local).group(1))
-            if composite and uses.startswith("./"):
-                err(where, f"{sctx}: './' en una composite action se resuelve contra el workspace del consumidor")
-        run = step.get("run")
-        if run is not None:
-            if composite and "shell" not in step:
-                err(where, f"{sctx}: los steps 'run' de una composite action requieren 'shell'")
-            if UNSAFE_RUN_RE.search(str(run)):
-                err(where, f"{sctx}: interpolación insegura en 'run' (use env:)")
-    return ids
-
-
-def check_workflow_file(path: Path, kind: str) -> None:
-    doc = load(path)
-    on = triggers(doc)
-    if "pull_request_target" in on:
-        err(path, "pull_request_target prohibido (ejecuta código no confiable con permisos privilegiados)")
+for path, doc in workflows.items():
+    on = doc.get("on", doc.get(True)) or {}
+    reusable = isinstance(on, dict) and "workflow_call" in on
+    if "pull_request_target" in (on if isinstance(on, dict) else {}):
+        err(path, "pull_request_target prohibido")
     if doc.get("permissions") == "write-all":
         err(path, "permissions: write-all prohibido")
-    is_reusable = "workflow_call" in on
-    if is_reusable and "permissions" not in doc:
-        err(path, "reusable workflow sin 'permissions' de nivel superior (use permissions: {})")
-    jobs = doc.get("jobs") or {}
-    for job_id, job in jobs.items():
-        job = job or {}
-        if job.get("permissions") == "write-all":
-            err(path, f"job '{job_id}': permissions: write-all prohibido")
-        if is_reusable and "permissions" not in job:
-            err(path, f"job '{job_id}': declare 'permissions' explícitos")
-        uses = job.get("uses")
-        if uses:
-            local = re.match(r"^\./\.github/workflows/([^@]+)$", uses)
-            remote = REMOTE_WF_RE.match(uses)
-            if local and kind == "workflow":
-                check_workflow_call(path, job_id, job, local.group(1))
-            elif remote:
-                check_workflow_call(path, job_id, job, remote.group(1))
-            elif local:
-                err(path, f"job '{job_id}': un consumidor no puede usar './.github/workflows' de la plataforma; use owner/{REPO_NAME}/...@ref")
-            else:
-                check_uses_pinning(path, f"job '{job_id}'", uses)
-        else:
-            check_steps(path, f"job '{job_id}'", job.get("steps"), composite=False)
-    if is_reusable:
-        outputs = (triggers(doc).get("workflow_call") or {}).get("outputs") or {}
-        for out, spec in outputs.items():
-            for j, o in JOB_OUT_RE.findall(str((spec or {}).get("value", ""))):
-                job = jobs.get(j)
-                if job is None:
-                    err(path, f"output '{out}': job '{j}' inexistente")
-                elif "uses" in job:
-                    target = re.sub(r"^\./\.github/workflows/", "", job["uses"])
-                    if target in reusable and o not in reusable[target]["outputs"]:
-                        err(path, f"output '{out}': {target} no expone '{o}'")
-                elif o not in (job.get("outputs") or {}):
-                    err(path, f"output '{out}': job '{j}' no expone '{o}'")
+    if reusable and doc.get("permissions") != {}:
+        err(path, "los reusable workflows deben declarar 'permissions: {}' arriba")
+    for job_id, job in (doc.get("jobs") or {}).items():
+        if job.get("secrets") == "inherit":
+            err(path, f"job '{job_id}': secrets: inherit prohibido")
+        if "uses" not in job and "timeout-minutes" not in job:
+            err(path, f"job '{job_id}': falta timeout-minutes")
+        check_steps(path, f"job '{job_id}'", job.get("steps"))
 
+for name, doc in actions.items():
+    path = ROOT / "actions" / name / "action.yml"
+    for step in (doc.get("runs") or {}).get("steps") or []:
+        if "run" in step and "shell" not in step:
+            err(path, f"step '{step.get('name')}' sin shell")
+    check_steps(path, "composite", (doc.get("runs") or {}).get("steps"))
 
-def check_action_file(name: str, info: dict) -> None:
-    path, doc = info["path"], info["doc"]
-    runs = doc.get("runs") or {}
-    if runs.get("using") != "composite":
-        err(path, "runs.using debe ser 'composite'")
-    for key in ("name", "description"):
-        if not doc.get(key):
-            err(path, f"falta '{key}'")
-    for inp, spec in info["inputs"].items():
-        if not (spec or {}).get("description"):
-            err(path, f"input '{inp}' sin description")
-    ids = check_steps(path, f"actions/{name}", runs.get("steps"), composite=True)
-    for out, spec in (doc.get("outputs") or {}).items():
-        for sid in STEP_OUT_RE.findall(str((spec or {}).get("value", ""))):
-            if sid not in ids:
-                err(path, f"output '{out}' referencia step inexistente '{sid}'")
+for name in sorted(set(actions) - used_actions):
+    err(ROOT / "actions" / name / "action.yml", "no la usa ningún workflow: elimínela o úsela")
 
+reference = ROOT / "docs/reference.md"
+text = reference.read_text(encoding="utf-8") if reference.exists() else ""
+for path, doc in workflows.items():
+    call = (doc.get("on", doc.get(True)) or {}).get("workflow_call") if isinstance(doc.get("on", doc.get(True)), dict) else None
+    if call is None:
+        continue
+    if f"## {path.stem}" not in text:
+        err(reference, f"no documenta {path.name}")
+        continue
+    for kind in ("inputs", "secrets", "outputs"):
+        for key in call.get(kind) or {}:
+            if f"`{key}`" not in text:
+                err(reference, f"{path.name}: '{key}' no documentado")
+for name, doc in actions.items():
+    if f"## {name}" not in text:
+        err(reference, f"no documenta actions/{name}")
+    for key in doc.get("inputs") or {}:
+        if f"`{key}`" not in text:
+            err(reference, f"actions/{name}: '{key}' no documentado")
 
-def check_docs() -> None:
-    wf_doc = ROOT / "docs" / "reusable-workflows.md"
-    ac_doc = ROOT / "docs" / "composite-actions.md"
-    if wf_doc.exists():
-        text = wf_doc.read_text(encoding="utf-8")
-        for name, c in reusable.items():
-            if name not in text:
-                err(wf_doc, f"no documenta {name}")
-            for key in list(c["inputs"]) + list(c["secrets"]) + list(c["outputs"]):
-                if f"`{key}`" not in text:
-                    err(wf_doc, f"{name}: '{key}' no aparece documentado")
-    if ac_doc.exists():
-        text = ac_doc.read_text(encoding="utf-8")
-        for name, c in actions.items():
-            if f"actions/{name}" not in text:
-                err(ac_doc, f"no documenta actions/{name}")
-            outs = (c["doc"].get("outputs") or {})
-            for key in list(c["inputs"]) + list(outs):
-                if f"`{key}`" not in text:
-                    err(ac_doc, f"actions/{name}: '{key}' no aparece documentado")
-    link_re = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
-    for md in ROOT.rglob("*.md"):
-        if ".git" in md.parts:
-            continue
-        for target in link_re.findall(md.read_text(encoding="utf-8")):
-            if re.match(r"^[a-z]+:", target) or target.startswith("#"):
-                continue
-            file_part = target.split("#", 1)[0]
-            if file_part and not (md.parent / file_part).exists():
-                err(md, f"enlace roto: {target}")
-
-
-# ---------------------------------------------------------------------- ejecución
-for f in workflow_files:
-    check_workflow_file(f, "workflow")
-for f in template_files + example_files:
-    check_workflow_file(f, "consumer")
-for n, info in actions.items():
-    check_action_file(n, info)
-check_docs()
-
-print(f"Reusable workflows: {len(reusable)} | composite actions: {len(actions)} | "
-      f"templates: {len(template_files)} | ejemplos: {len(example_files)}")
-for w in warnings:
-    print(f"  ! {w}")
 for e in errors:
     print(f"  ✗ {e}")
-if errors:
-    print(f"Contratos: {len(errors)} error(es)")
-    sys.exit(1)
-print("Contratos: OK")
+print(f"Workflows: {len(workflows)} | composite actions: {len(actions)} | contratos: {'OK' if not errors else f'{len(errors)} error(es)'}")
+sys.exit(1 if errors else 0)

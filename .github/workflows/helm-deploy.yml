@@ -1,0 +1,215 @@
+# Despliega un chart Helm en AKS por digest inmutable y valida end-to-end en el mismo job:
+# rollout, pods Ready, endpoints del Service, HPA, Ingress público y respuesta HTTP esperada.
+# El job corre en el GitHub Environment indicado (aprobación) y conserva evidencias como artefacto.
+# Convención: Deployment, Service, Ingress y HPA se llaman como el release.
+name: Helm Deploy
+
+on:
+  workflow_call:
+    inputs:
+      aks-cluster-name:
+        description: Nombre del clúster AKS.
+        type: string
+        required: true
+      aks-resource-group:
+        description: Resource group del clúster AKS.
+        type: string
+        required: true
+      namespace:
+        description: Namespace destino (debe existir; lo crea aks-bootstrap).
+        type: string
+        required: true
+      chart-path:
+        description: Ruta del chart en el repo consumidor.
+        type: string
+        required: true
+      release-name:
+        description: Nombre del release (y de sus recursos).
+        type: string
+        required: true
+      image:
+        description: Imagen por digest (registry/name@sha256:...). Se rechazan tags.
+        type: string
+        required: true
+      ref:
+        description: Commit del repo consumidor cuyo chart se despliega. Vacío = github.sha.
+        type: string
+        required: false
+        default: ''
+      environment:
+        description: GitHub Environment del despliegue (required reviewers).
+        type: string
+        required: true
+      ingress-path:
+        description: Ruta solicitada a través del Ingress en la validación E2E.
+        type: string
+        required: false
+        default: /
+      expected-content:
+        description: Texto que debe contener la respuesta HTTP 200 vía Ingress. Vacío = solo se valida el código.
+        type: string
+        required: false
+        default: ''
+      timeout-seconds:
+        description: Timeout del rollout y de cada validación.
+        type: number
+        required: false
+        default: 300
+    secrets:
+      AZURE_CLIENT_ID:
+        description: Client ID de la identidad federada (AKS RBAC Writer en el namespace).
+        required: true
+      AZURE_TENANT_ID:
+        description: Tenant ID de Entra ID.
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        description: Suscripción del clúster.
+        required: true
+    outputs:
+      endpoint:
+        description: URL pública validada.
+        value: ${{ jobs.deploy.outputs.endpoint }}
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.release-name }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      endpoint: ${{ steps.e2e.outputs.endpoint }}
+    env:
+      NAMESPACE: ${{ inputs.namespace }}
+      RELEASE: ${{ inputs.release-name }}
+      IMAGE: ${{ inputs.image }}
+      TIMEOUT: ${{ inputs.timeout-seconds }}
+      EVIDENCE_DIR: ${{ github.workspace }}/.evidence
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          dns='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'
+          [[ "$NAMESPACE" =~ $dns ]] || { echo "::error::namespace inválido: '$NAMESPACE'"; exit 1; }
+          [[ "$RELEASE" =~ $dns ]] || { echo "::error::release-name inválido: '$RELEASE'"; exit 1; }
+          [[ "$IMAGE" =~ ^[^@[:space:]]+@sha256:[a-f0-9]{64}$ ]] || { echo "::error::image debe ser registry/name@sha256:<digest> (nunca un tag)"; exit 1; }
+          mkdir -p "$EVIDENCE_DIR"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Connect to AKS
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/aks-connect@v1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          cluster-name: ${{ inputs.aks-cluster-name }}
+          resource-group: ${{ inputs.aks-resource-group }}
+
+      # Idempotente. --rollback-on-failure revierte al release anterior si el rollout no queda listo.
+      - name: Helm upgrade --install
+        env:
+          CHART: ${{ inputs.chart-path }}
+        run: |
+          set -euo pipefail
+          helm upgrade --install "$RELEASE" "$CHART" --namespace "$NAMESPACE" \
+            --set-string image.repository="${IMAGE%@*}" --set-string image.digest="${IMAGE#*@}" \
+            --wait --rollback-on-failure --timeout "${TIMEOUT}s" --history-max 10
+          helm history "$RELEASE" -n "$NAMESPACE" --max 5 | tee "$EVIDENCE_DIR/helm-history.txt"
+
+      - name: Validate Deployment and pods
+        run: |
+          set -euo pipefail
+          kubectl rollout status -n "$NAMESPACE" "deployment/$RELEASE" --timeout="${TIMEOUT}s"
+          json="$(kubectl get deployment -n "$NAMESPACE" "$RELEASE" -o json)"
+          desired="$(jq -r '.spec.replicas // 1' <<<"$json")"
+          selector="$(jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")' <<<"$json")"
+          # Pods Ready, ignorando los que terminan de la revisión anterior.
+          ready="$(kubectl get pods -n "$NAMESPACE" -l "$selector" -o json | jq '[.items[]
+            | select(.metadata.deletionTimestamp == null)
+            | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length')"
+          kubectl get pods -n "$NAMESPACE" -l "$selector" -o wide | tee "$EVIDENCE_DIR/pods.txt"
+          (( ready >= desired )) || { echo "::error::Pods Ready ${ready}/${desired}"; exit 1; }
+
+      - name: Validate Service endpoints and HPA
+        run: |
+          set -euo pipefail
+          kubectl get service -n "$NAMESPACE" "$RELEASE" -o wide | tee "$EVIDENCE_DIR/service.txt"
+          deadline=$((SECONDS + TIMEOUT))
+          until (( $(kubectl get endpointslices -n "$NAMESPACE" -l "kubernetes.io/service-name=${RELEASE}" -o json \
+                    | jq '[.items[].endpoints[]? | select(.conditions.ready == true)] | length') > 0 )); do
+            (( SECONDS < deadline )) || { echo "::error::El Service ${RELEASE} no tiene endpoints listos"; exit 1; }
+            sleep 5
+          done
+          kubectl get endpointslices -n "$NAMESPACE" -l "kubernetes.io/service-name=${RELEASE}" | tee "$EVIDENCE_DIR/endpoints.txt"
+          read -r min max current < <(kubectl get hpa -n "$NAMESPACE" "$RELEASE" -o json \
+            | jq -r '"\(.spec.minReplicas // 1) \(.spec.maxReplicas) \(.status.currentReplicas // 0)"')
+          kubectl get hpa -n "$NAMESPACE" "$RELEASE" | tee "$EVIDENCE_DIR/hpa.txt"
+          (( current >= min && current <= max )) || { echo "::error::Réplicas ${current} fuera del rango del HPA ${min}-${max}"; exit 1; }
+
+      - name: End-to-end check via Ingress
+        id: e2e
+        env:
+          INGRESS_PATH: ${{ inputs.ingress-path }}
+          EXPECTED_CONTENT: ${{ inputs.expected-content }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + TIMEOUT)); host=""
+          until [[ -n "$host" ]]; do
+            host="$(kubectl get ingress -n "$NAMESPACE" "$RELEASE" -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}')"
+            if [[ -z "$host" ]]; then
+              (( SECONDS < deadline )) || { echo "::error::El Ingress ${RELEASE} no obtuvo dirección pública"; exit 1; }
+              sleep 5
+            fi
+          done
+          kubectl get ingress -n "$NAMESPACE" "$RELEASE" -o wide | tee "$EVIDENCE_DIR/ingress.txt"
+          url="http://${host}${INGRESS_PATH}"
+          echo "endpoint=${url}" >> "$GITHUB_OUTPUT"
+          body="$EVIDENCE_DIR/response-body.txt"
+          # Reintentos: la configuración del Ingress puede tardar unos segundos en propagarse.
+          until code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' "$url" || echo 000)" \
+                && [[ "$code" == "200" ]] && { [[ -z "$EXPECTED_CONTENT" ]] || grep -qF -- "$EXPECTED_CONTENT" "$body"; }; do
+            (( SECONDS < deadline )) || { echo "::error::GET ${url} -> HTTP ${code}; se esperaba 200 con '${EXPECTED_CONTENT}'"; cat "$body" || true; exit 1; }
+            sleep 5
+          done
+          curl -sS -i --max-time 10 "$url" | tee "$EVIDENCE_DIR/curl.txt"; echo
+          {
+            echo "### Validación end-to-end"
+            echo "- \`GET ${url}\` → HTTP ${code}"
+            echo "- Respuesta: \`$(head -c 200 "$body")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect evidence
+        if: ${{ always() }}
+        run: |
+          mkdir -p "$EVIDENCE_DIR"
+          kubectl get deployment,replicaset,pods,service,endpointslices,ingress,hpa -n "$NAMESPACE" -o wide > "$EVIDENCE_DIR/resources.txt" 2>&1 || true
+          kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp > "$EVIDENCE_DIR/events.txt" 2>&1 || true
+          cat "$EVIDENCE_DIR/resources.txt"
+
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        run: |
+          kubectl describe deployment -n "$NAMESPACE" "$RELEASE" || true
+          kubectl logs -n "$NAMESPACE" "deployment/$RELEASE" --all-containers --tail=100 || true
+          tail -n 30 "$EVIDENCE_DIR/events.txt" || true
+
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployment-evidence
+          path: .evidence/
+          if-no-files-found: ignore
+          retention-days: 30

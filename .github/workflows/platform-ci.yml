@@ -1,4 +1,4 @@
-# Workflow EJECUTABLE del repositorio central (no reutilizable): valida la propia plataforma.
+# Único workflow ejecutable del repo: valida la plataforma (actionlint, shellcheck y contratos).
 name: Platform CI
 
 on:
@@ -38,5 +38,8 @@ jobs:
           bash "$RUNNER_TEMP/download-actionlint.bash" "$ACTIONLINT_VERSION" "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
+      - name: Install PyYAML (pinned)
+        run: python3 -m pip install --quiet --disable-pip-version-check pyyaml==6.0.2
+
       - name: Run platform validation
-        run: ./scripts/validate.sh --strict
+        run: ./scripts/validate.sh

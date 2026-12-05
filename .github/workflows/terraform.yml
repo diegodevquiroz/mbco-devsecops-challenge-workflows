@@ -1,0 +1,203 @@
+# Terraform contra Azure (OIDC): fmt/validate + plan y, opcionalmente, apply del MISMO plan con aprobación.
+# El apply solo corre si el plan tiene cambios y se protege con un GitHub Environment (required reviewers).
+name: Terraform
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directorio raíz del módulo Terraform.
+        type: string
+        required: true
+      backend-config:
+        description: Configuración parcial del backend, una entrada key=value por línea.
+        type: string
+        required: false
+        default: ''
+      var-file:
+        description: Archivo .tfvars relativo a working-directory. Vacío = ninguno.
+        type: string
+        required: false
+        default: ''
+      apply:
+        description: Aplica el plan si contiene cambios.
+        type: boolean
+        required: false
+        default: false
+      environment:
+        description: GitHub Environment del apply (aprobación obligatoria si apply=true).
+        type: string
+        required: false
+        default: ''
+      terraform-version:
+        description: Versión exacta de Terraform.
+        type: string
+        required: false
+        default: 1.17.2
+    secrets:
+      AZURE_CLIENT_ID:
+        description: Client ID de la identidad federada.
+        required: true
+      AZURE_TENANT_ID:
+        description: Tenant ID de Entra ID.
+        required: true
+      AZURE_SUBSCRIPTION_ID:
+        description: Suscripción de destino.
+        required: true
+    outputs:
+      has-changes:
+        description: "'true' si el plan contiene cambios."
+        value: ${{ jobs.plan.outputs.has-changes }}
+
+permissions: {}
+
+env:
+  ARM_USE_OIDC: 'true'
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: '0'
+
+jobs:
+  plan:
+    name: Terraform plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      has-changes: ${{ steps.plan.outputs.has-changes }}
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Validate inputs
+        env:
+          APPLY: ${{ inputs.apply }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        working-directory: .
+        run: |
+          if [[ "$APPLY" == "true" && -z "$ENVIRONMENT" ]]; then
+            echo "::error::apply=true requiere environment (aprobación obligatoria)"; exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform (fmt + validate)
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@v1
+        with:
+          terraform-version: ${{ inputs.terraform-version }}
+          working-directory: ${{ inputs.working-directory }}
+          validate: 'true'
+
+      - name: Terraform init
+        env:
+          BACKEND_CONFIG: ${{ inputs.backend-config }}
+        run: |
+          set -euo pipefail
+          args=(-input=false -reconfigure)
+          while IFS= read -r line; do
+            line="$(echo "$line" | xargs)"
+            [[ -z "$line" || "$line" == \#* ]] || args+=("-backend-config=${line}")
+          done <<< "$BACKEND_CONFIG"
+          terraform init "${args[@]}"
+
+      - name: Terraform plan
+        id: plan
+        env:
+          VAR_FILE: ${{ inputs.var-file }}
+        run: |
+          set -uo pipefail
+          args=(-input=false -lock-timeout=5m -out=tfplan -detailed-exitcode -no-color)
+          if [[ -n "$VAR_FILE" ]]; then args+=("-var-file=${VAR_FILE}"); fi
+          terraform plan "${args[@]}"
+          case $? in
+            0) echo "has-changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has-changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::terraform plan falló"; exit 1 ;;
+          esac
+
+      - name: Plan summary
+        env:
+          HAS_CHANGES: ${{ steps.plan.outputs.has-changes }}
+        run: |
+          {
+            echo "### Terraform plan · cambios: **${HAS_CHANGES}**"
+            echo '```'
+            terraform show -no-color tfplan | grep -E '^\s*[#~+-]|^Plan:|^No changes' | head -n 200
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # El plan puede contener valores sensibles: retención mínima.
+      - name: Upload plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terraform-plan
+          path: |
+            ${{ inputs.working-directory }}/tfplan
+            ${{ inputs.working-directory }}/.terraform.lock.hcl
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  apply:
+    name: Terraform apply
+    needs: plan
+    if: ${{ inputs.apply && needs.plan.outputs.has-changes == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: terraform-apply-${{ github.repository }}-${{ inputs.working-directory }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: terraform-plan
+          path: ${{ inputs.working-directory }}
+
+      - name: Set up Terraform
+        uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/setup-terraform@v1
+        with:
+          terraform-version: ${{ inputs.terraform-version }}
+          validate: 'false'
+
+      - name: Terraform init
+        env:
+          BACKEND_CONFIG: ${{ inputs.backend-config }}
+        run: |
+          set -euo pipefail
+          args=(-input=false -reconfigure)
+          while IFS= read -r line; do
+            line="$(echo "$line" | xargs)"
+            [[ -z "$line" || "$line" == \#* ]] || args+=("-backend-config=${line}")
+          done <<< "$BACKEND_CONFIG"
+          terraform init "${args[@]}"
+
+      # Aplica exactamente el plan revisado; nunca re-planifica.
+      - name: Terraform apply (saved plan)
+        run: terraform apply -input=false -lock-timeout=5m -no-color tfplan

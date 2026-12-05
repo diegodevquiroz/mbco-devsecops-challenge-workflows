@@ -1,7 +1,0 @@
-{
-  "name": "Terraform Infrastructure (DevSecOps)",
-  "description": "Checkov, terraform fmt/validate/plan y apply con aprobación sobre Azure (OIDC) usando la plataforma DevSecOps central.",
-  "iconName": "octicon server",
-  "categories": ["HCL", "Deployment"],
-  "filePatterns": ["\\.tf$"]
-}

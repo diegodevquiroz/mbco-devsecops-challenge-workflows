@@ -1,7 +1,4 @@
-# Reusable workflow: SCA de Pull Requests con GitHub Dependency Review (GitHub Advanced Security).
-# Bloquea el PR si introduce dependencias con vulnerabilidades de la severidad indicada o superior.
-# Solo tiene efecto en eventos pull_request (compara base y head del PR).
-# Contrato documentado en docs/reusable-workflows.md#dependency-review
+# SCA de Pull Requests con GitHub Dependency Review: bloquea dependencias nuevas vulnerables.
 name: Dependency Review
 
 on:
@@ -12,17 +9,13 @@ on:
         type: string
         required: false
         default: high
-      fail-on-scopes:
-        description: Ámbitos de dependencias evaluados (runtime, development, unknown), separados por coma.
-        type: string
-        required: false
-        default: runtime
 
 permissions: {}
 
 jobs:
   review:
     name: Dependency review
+    # Compara base y head del PR: en otros eventos no aplica.
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -38,5 +31,4 @@ jobs:
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: ${{ inputs.fail-on-severity }}
-          fail-on-scopes: ${{ inputs.fail-on-scopes }}
-          comment-summary-in-pr: never
+          fail-on-scopes: runtime
