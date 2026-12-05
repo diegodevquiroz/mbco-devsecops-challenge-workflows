@@ -162,7 +162,7 @@ En el `environment` indicado: `helm upgrade --install` por digest y validación 
 
 ## Composite actions
 
-Las usan los reusable workflows por referencia completa (`<owner>/mbco-devsecops-challenge-workflows/actions/<x>@v1`): en un workflow reutilizable, `./` apuntaría al repo consumidor.
+Las usan los reusable workflows por referencia completa (`<owner>/mbco-devsecops-challenge-workflows/actions/<x>@main`): en un workflow reutilizable, `./` apuntaría al repo consumidor.
 
 ### aks-connect
 

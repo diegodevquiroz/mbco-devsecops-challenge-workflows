@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Plataforma DevSecOps sobre GitHub Actions: reusable workflows en `.github/workflows/` (todos `workflow_call`, salvo `platform-ci.yml`) y composite actions en `actions/`. Los consumidores son `mbco-devsecops-challenge-app` y `mbco-devsecops-challenge-infra`, que referencian `@v1`.
+Plataforma DevSecOps sobre GitHub Actions: reusable workflows en `.github/workflows/` (todos `workflow_call`, salvo `platform-ci.yml`) y composite actions en `actions/`. Los consumidores son `mbco-devsecops-challenge-app` y `mbco-devsecops-challenge-infra`, que referencian `@main`.
 
 ## Reglas
 
@@ -13,7 +13,7 @@ Plataforma DevSecOps sobre GitHub Actions: reusable workflows en `.github/workfl
    - Valores dinámicos siempre por `env:`, nunca `${{ }}` dentro de `run:`.
    - `actions/checkout` con `persist-credentials: false`.
    - Nunca `secrets: inherit` ni `pull_request_target`.
-4. **Composite actions dentro de workflows:** referenciarlas como `diegodevquiroz/mbco-devsecops-challenge-workflows/actions/<x>@v1`. Con `./`, la ruta apunta al repo del consumidor.
+4. **Composite actions dentro de workflows:** referenciarlas como `diegodevquiroz/mbco-devsecops-challenge-workflows/actions/<x>@main`. Con `./`, la ruta apunta al repo del consumidor.
 5. **Jobs:** `runs-on: ubuntu-latest` y `timeout-minutes`. Los reportes se suben con `if: always()` antes del gate y los diagnósticos se ejecutan con `if: failure()`.
 6. **Sin acciones externas no autorizadas:** no ejecutar `terraform apply`, despliegues ni pushes sin autorización explícita. No afirmar que una validación pasó si no se ejecutó.
 

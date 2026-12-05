@@ -37,13 +37,13 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/codeql.yml@v1
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/codeql.yml@main
 
   image:
     permissions:
       contents: read
       id-token: write
-    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/docker-build-push.yml@v1
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/docker-build-push.yml@main
     with:
       registry: ${{ vars.ACR_LOGIN_SERVER }}
       image-name: my-service
@@ -66,7 +66,7 @@ El llamador concede los permisos que indica la referencia y pasa los secretos un
 
 ## Versionado
 
-SemVer con tags. Los consumidores usan el tag mayor móvil `@v1` y lo mueven en cada release compatible:
+SemVer con tags. Los consumidores usan el tag mayor móvil `@main` y lo mueven en cada release compatible:
 
 ```bash
 git tag v1.0.0
