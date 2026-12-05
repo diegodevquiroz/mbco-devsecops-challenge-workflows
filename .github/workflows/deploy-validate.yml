@@ -61,6 +61,51 @@ on:
         type: string
         required: false
         default: ''
+      chart-path:
+        description: Chart Helm del repo consumidor (modo Helm). Vacío = manifiestos o Deployment generado.
+        type: string
+        required: false
+        default: ''
+      release-name:
+        description: Nombre del release Helm.
+        type: string
+        required: false
+        default: ''
+      helm-values-file:
+        description: Archivo de valores adicional para el chart.
+        type: string
+        required: false
+        default: ''
+      ref:
+        description: Commit/ref del repo consumidor a desplegar. Vacío = github.sha.
+        type: string
+        required: false
+        default: ''
+      service-name:
+        description: Service a validar (endpoints listos). Vacío = omitir.
+        type: string
+        required: false
+        default: ''
+      check-hpa:
+        description: Valida el HPA del Deployment.
+        type: boolean
+        required: false
+        default: false
+      ingress-name:
+        description: Ingress usado para la prueba HTTP end-to-end. Vacío = omitir.
+        type: string
+        required: false
+        default: ''
+      ingress-path:
+        description: Ruta solicitada a través del Ingress.
+        type: string
+        required: false
+        default: /
+      expected-content:
+        description: Texto que debe contener la respuesta vía Ingress.
+        type: string
+        required: false
+        default: ''
       timeout-seconds:
         description: Timeout de rollout y verificaciones.
         type: number
@@ -82,6 +127,9 @@ on:
       ready-replicas:
         description: Réplicas listas tras la validación.
         value: ${{ jobs.validate.outputs.ready-replicas }}
+      endpoint:
+        description: URL pública validada a través del Ingress.
+        value: ${{ jobs.validate.outputs.endpoint }}
 
 permissions: {}
 
@@ -102,6 +150,11 @@ jobs:
       container-port: ${{ inputs.container-port }}
       replicas: ${{ inputs.replicas }}
       manifests-path: ${{ inputs.manifests-path }}
+      chart-path: ${{ inputs.chart-path }}
+      release-name: ${{ inputs.release-name }}
+      helm-values-file: ${{ inputs.helm-values-file }}
+      ref: ${{ inputs.ref }}
+      create-namespace: ${{ inputs.chart-path == '' }}
       environment: ${{ inputs.environment }}
       timeout-seconds: ${{ inputs.timeout-seconds }}
       use-kubelogin: ${{ inputs.use-kubelogin }}
@@ -125,6 +178,11 @@ jobs:
       container-port: ${{ inputs.container-port }}
       health-check-path: ${{ inputs.health-check-path }}
       health-check-url: ${{ inputs.health-check-url }}
+      service-name: ${{ inputs.service-name }}
+      check-hpa: ${{ inputs.check-hpa }}
+      ingress-name: ${{ inputs.ingress-name }}
+      ingress-path: ${{ inputs.ingress-path }}
+      expected-content: ${{ inputs.expected-content }}
       timeout-seconds: ${{ inputs.timeout-seconds }}
       use-kubelogin: ${{ inputs.use-kubelogin }}
     secrets:

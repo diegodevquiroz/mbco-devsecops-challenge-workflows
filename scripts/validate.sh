@@ -62,7 +62,7 @@ if have jq; then
     jq -e '(.name|type=="string") and (.description|type=="string") and (.categories|type=="array")' "$p" >/dev/null \
       || { echo "  ✗ $p: requiere name, description y categories"; tpl_bad=1; }
   done
-  (( tpl_bad == 0 )) && record PASS "template properties" || record FAIL "template properties"
+  if (( tpl_bad == 0 )); then record PASS "template properties"; else record FAIL "template properties"; fi
 else record SKIP "json (falta jq)"; fi
 
 section "actionlint"

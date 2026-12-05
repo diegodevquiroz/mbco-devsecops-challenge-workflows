@@ -19,6 +19,7 @@ jobs:
     if: ${{ github.event_name == 'pull_request' }}
     permissions:
       contents: read
+      security-events: write # CodeQL sube resultados a Code Scanning
     uses: your-org/mbco-devsecops-challenge-workflows/.github/workflows/pull-request.yml@v1
     with:
       java-version: '21'

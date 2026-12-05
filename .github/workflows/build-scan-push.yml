@@ -26,6 +26,11 @@ on:
         type: string
         required: false
         default: '.'
+      run-security-scan:
+        description: Ejecuta security-scan (Trivy fs) antes de la imagen. Desactivar si los gates de PR ya cubren SCA/secretos (Trivy image escanea igualmente las dependencias empaquetadas).
+        type: boolean
+        required: false
+        default: true
       image-name:
         description: Repositorio de la imagen dentro del registry (sin registry ni tag).
         type: string
@@ -107,9 +112,11 @@ jobs:
       java-version: ${{ inputs.java-version }}
       maven-version: ${{ inputs.maven-version }}
       working-directory: ${{ inputs.working-directory }}
+      upload-package: true
 
   security-scan:
     name: Security
+    if: ${{ inputs.run-security-scan }}
     permissions:
       contents: read
     uses: ./.github/workflows/security-scan.yml
@@ -121,7 +128,7 @@ jobs:
   image:
     name: Image
     needs: [java-build, security-scan]
-    # java-build puede estar omitido (run-java-build=false); cualquier fallo o cancelación bloquea.
+    # java-build/security-scan pueden estar omitidos; cualquier fallo o cancelación bloquea.
     if: ${{ !failure() && !cancelled() }}
     permissions:
       contents: read

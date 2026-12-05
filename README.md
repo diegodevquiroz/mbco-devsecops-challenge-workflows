@@ -31,7 +31,7 @@ Cada equipo mantenía su propio YAML de CI/CD: lógica duplicada, controles de s
 ```mermaid
 flowchart LR
   C["Repo consumidor"] -->|"uses: …@v1"| O["Orquestadores<br/>pull-request · build-scan-push<br/>deploy-validate · infra"]
-  O --> A["Atómicos<br/>java-build · security-scan · docker-build-push<br/>deploy-aks · validate-deployment · terraform-plan/apply"]
+  O --> A["Atómicos<br/>java-build · security-scan · codeql · dependency-review<br/>docker-build-push · deploy-aks · aks-bootstrap<br/>validate-deployment · terraform-plan/apply"]
   C -->|"uses: …/actions/x@v1"| CA["Composite actions"]
   A -->|OIDC| AZ[("Azure: ACR · AKS · tfstate")]
 ```
@@ -44,15 +44,18 @@ Detalle, flujos y decisiones (ADR): [docs/architecture.md](docs/architecture.md)
 
 | Workflow | Tipo | Propósito |
 |---|---|---|
-| `pull-request.yml` | Orquestador | Validación de PR: build + seguridad, sin credenciales. |
+| `pull-request.yml` | Orquestador | Validación de PR: build + CodeQL + Dependency Review + IaC, sin credenciales cloud. |
 | `build-scan-push.yml` | Orquestador | Build → seguridad → imagen escaneada → push. Devuelve el digest. |
 | `deploy-validate.yml` | Orquestador | Despliegue en AKS + validación. |
 | `infra.yml` | Orquestador | Checkov → plan → apply opcional con aprobación. |
 | `java-build.yml` | Atómico | Build y tests Maven. |
-| `security-scan.yml` | Atómico | Trivy fs (SCA + secretos) y Checkov. |
+| `security-scan.yml` | Atómico | Trivy fs (SCA + secretos) y Checkov (incluido el chart Helm renderizado). |
+| `codeql.yml` | Atómico | SAST con CodeQL y gate por severidad. |
+| `dependency-review.yml` | Atómico | SCA de PR con Dependency Review. |
 | `docker-build-push.yml` | Atómico | Build, escaneo, SBOM, gate y push a ACR. |
-| `deploy-aks.yml` | Atómico | Despliegue en AKS con rollback. |
-| `validate-deployment.yml` | Atómico | Rollout, réplicas y health checks. |
+| `deploy-aks.yml` | Atómico | Despliegue en AKS (Helm por digest, manifiestos o generado) con rollback. |
+| `aks-bootstrap.yml` | Atómico | `kubectl get nodes`, Ingress NGINX (Helm) y namespace con Pod Security. |
+| `validate-deployment.yml` | Atómico | Rollout, pods, endpoints, HPA, curl vía Ingress y evidencias. |
 | `terraform-plan.yml` | Atómico | fmt/init/validate/plan y publicación del plan. |
 | `terraform-apply.yml` | Atómico | Apply del plan guardado. |
 

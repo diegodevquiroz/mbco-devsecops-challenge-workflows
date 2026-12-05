@@ -1,5 +1,7 @@
 # Reusable workflow (orquestador): validación de Pull Requests.
-# Compone java-build.yml + security-scan.yml. No publica artefactos desplegables ni usa credenciales cloud.
+# Compone java-build.yml + codeql.yml (SAST) + dependency-review.yml (SCA) + security-scan.yml (IaC/Trivy fs).
+# No publica artefactos desplegables ni usa credenciales cloud.
+# El llamador debe conceder security-events: write si run-codeql=true.
 # Contrato documentado en docs/reusable-workflows.md#pull-request
 name: Pull Request Validation
 
@@ -26,6 +28,36 @@ on:
         type: string
         required: false
         default: '.'
+      run-codeql:
+        description: Ejecuta SAST con CodeQL (requiere security-events write en el llamador).
+        type: boolean
+        required: false
+        default: true
+      codeql-language:
+        description: Lenguaje de CodeQL.
+        type: string
+        required: false
+        default: java-kotlin
+      codeql-fail-on-severity:
+        description: Umbral de security-severity de CodeQL que bloquea ('none' = no bloquea).
+        type: string
+        required: false
+        default: '7.0'
+      run-dependency-review:
+        description: Ejecuta Dependency Review (solo en eventos pull_request).
+        type: boolean
+        required: false
+        default: true
+      dependency-review-fail-on-severity:
+        description: Severidad mínima de Dependency Review que bloquea.
+        type: string
+        required: false
+        default: high
+      scan-filesystem:
+        description: Ejecuta Trivy fs (SCA y secretos). Desactivar si Dependency Review y Secret Scanning cubren la necesidad.
+        type: boolean
+        required: false
+        default: true
       scan-iac:
         description: Ejecuta Checkov sobre iac-directory.
         type: boolean
@@ -33,6 +65,21 @@ on:
         default: false
       iac-directory:
         description: Directorio IaC para Checkov.
+        type: string
+        required: false
+        default: ''
+      iac-framework:
+        description: Frameworks de Checkov separados por coma. Vacío = autodetección.
+        type: string
+        required: false
+        default: ''
+      helm-chart:
+        description: Chart Helm a renderizar y escanear con Checkov. Vacío = omitir.
+        type: string
+        required: false
+        default: ''
+      helm-values-file:
+        description: Valores para renderizar helm-chart.
         type: string
         required: false
         default: ''
@@ -65,14 +112,40 @@ jobs:
       maven-version: ${{ inputs.maven-version }}
       working-directory: ${{ inputs.working-directory }}
 
+  codeql:
+    name: SAST
+    if: ${{ inputs.run-codeql }}
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
+    with:
+      language: ${{ inputs.codeql-language }}
+      java-version: ${{ inputs.java-version }}
+      fail-on-severity: ${{ inputs.codeql-fail-on-severity }}
+
+  dependency-review:
+    name: SCA
+    if: ${{ inputs.run-dependency-review && github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/dependency-review.yml
+    with:
+      fail-on-severity: ${{ inputs.dependency-review-fail-on-severity }}
+
   security-scan:
     name: Security
+    if: ${{ inputs.scan-filesystem || inputs.scan-iac }}
     permissions:
       contents: read
     uses: ./.github/workflows/security-scan.yml
     with:
       working-directory: ${{ inputs.working-directory }}
+      scan-filesystem: ${{ inputs.scan-filesystem }}
       scan-iac: ${{ inputs.scan-iac }}
       iac-directory: ${{ inputs.iac-directory }}
+      iac-framework: ${{ inputs.iac-framework }}
+      helm-chart: ${{ inputs.helm-chart }}
+      helm-values-file: ${{ inputs.helm-values-file }}
       severity: ${{ inputs.severity }}
       fail-on-findings: ${{ inputs.fail-on-findings }}

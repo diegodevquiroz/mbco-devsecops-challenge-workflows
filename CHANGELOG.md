@@ -17,6 +17,12 @@ Primera versión funcional de la plataforma; se publicará como `v1.0.0`. Las ve
 - Plantillas: consumen los orquestadores en remoto, `filePatterns` como regex e `iconName` como octicon.
 
 ### Added
+- `codeql.yml` (SAST con gate por `security-severity`), `dependency-review.yml` (SCA de PR) y `aks-bootstrap.yml` (kubectl get nodes, Ingress NGINX por Helm y namespace con Pod Security Admission).
+- `pull-request.yml` compone CodeQL y Dependency Review; **el llamador debe conceder `security-events: write`**. Nuevos inputs `run-codeql`, `codeql-*`, `run-dependency-review`, `dependency-review-fail-on-severity`, `scan-filesystem`, `iac-framework`, `helm-chart`, `helm-values-file`.
+- `security-scan.yml`: `iac-framework` y escaneo del chart Helm renderizado (`helm-chart`, `helm-values-file`).
+- `deploy-aks.yml`/`deploy-validate.yml`: modo Helm (`chart-path`, `release-name`, `helm-values-file`, `helm-version`) que exige digest, y `ref` para desplegar el commit exacto.
+- `validate-deployment.yml`: pods Ready, endpoints del Service, HPA, prueba HTTP vía Ingress (`expected-status`, `expected-content`) y artefacto de evidencias; output `endpoint`.
+- `java-build.yml`: `upload-package` (artefacto del JAR). `build-scan-push.yml`: `run-security-scan`.
 - Outputs: `project-version`, `image`, `image-digest`, `image-ref-digest`, `has-changes`, `trivy-findings`, `checkov-failed`, `ready-replicas`.
 - SBOM CycloneDX, reportes JSON/SARIF como artefactos y resúmenes por job.
 - Diagnóstico y rollback en `deploy-aks`, y health check por port-forward en `validate-deployment`.
