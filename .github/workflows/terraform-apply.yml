@@ -173,8 +173,10 @@ jobs:
           args=(-input=false -lock-timeout=5m -out=tfplan -detailed-exitcode -no-color)
           if [[ "$ACTION" == destroy ]]; then args+=(-destroy); fi
           if [[ -n "$VAR_FILE" ]]; then args+=("-var-file=${VAR_FILE}"); fi
-          terraform plan "${args[@]}"
-          case $? in
+          # GitHub ejecuta run: con bash -e; "|| rc=$?" evita que el exit code 2 (plan con cambios) corte el step.
+          rc=0
+          terraform plan "${args[@]}" || rc=$?
+          case $rc in
             0) echo "has-changes=false" >> "$GITHUB_OUTPUT" ;;
             2) echo "has-changes=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::terraform plan falló"; exit 1 ;;
