@@ -46,34 +46,94 @@ runs:
         REPORT_DIR: ${{ github.workspace }}/.iac-reports
       run: |
         set -euo pipefail
-        python -m pip install --quiet --disable-pip-version-check "checkov==${CHECKOV_VERSION}"
+
+        python -m pip install --quiet --disable-pip-version-check \
+          "checkov==${CHECKOV_VERSION}"
+
         mkdir -p "$REPORT_DIR"
-        scan() { # $1 directorio, $2 framework(s), $3 nombre del reporte -> imprime checks fallidos
-          local args=(--directory "$1" --soft-fail --compact -o cli -o json -o sarif
-                      --output-file-path "console,$REPORT_DIR/$3.json,$REPORT_DIR/$3.sarif")
-          if [[ -n "$2" ]]; then args+=(--framework "$2"); fi
-          if [[ -n "$SKIP_CHECKS" ]]; then args+=(--skip-check "$SKIP_CHECKS"); fi
+
+        scan() {
+          local directory="$1"
+          local framework="$2"
+          local report_name="$3"
+          local output_dir="$REPORT_DIR/$report_name"
+
+          mkdir -p "$output_dir"
+
+          local args=(
+            --directory "$directory"
+            --soft-fail
+            --compact
+            -o cli
+            -o json
+            -o sarif
+            --output-file-path "$output_dir"
+          )
+
+          if [[ -n "$framework" ]]; then
+            args+=(--framework "$framework")
+          fi
+
+          if [[ -n "$SKIP_CHECKS" ]]; then
+            args+=(--skip-check "$SKIP_CHECKS")
+          fi
+
+          echo "Scanning: $directory"
+          echo "Framework: ${framework:-auto}"
+          echo "Report directory: $output_dir"
+
           checkov "${args[@]}" >&2
-          jq '[if type == "array" then .[] else . end | .summary.failed // 0] | add // 0' "$REPORT_DIR/$3.json"
+
+          local json_file="$output_dir/results_json.json"
+
+          if [[ ! -f "$json_file" ]]; then
+            echo "::error::Checkov no generó el reporte JSON: $json_file"
+            return 1
+          fi
+
+          jq '
+            [
+              if type == "array" then .[] else . end
+              | .summary.failed // 0
+            ] | add // 0
+          ' "$json_file"
         }
-        failed="$(scan "$DIRECTORY" "$FRAMEWORK" checkov)"
+
+        failed="$(scan "$DIRECTORY" "$FRAMEWORK" "checkov")"
+
         if [[ -n "$HELM_CHART" ]]; then
-          # Se escanean los manifiestos que realmente se aplicarían. Namespace no-default (CKV_K8S_21).
-          values=(); if [[ -n "$HELM_VALUES" ]]; then values=(-f "$HELM_VALUES"); fi
+          values=()
+
+          if [[ -n "$HELM_VALUES" ]]; then
+            values=(-f "$HELM_VALUES")
+          fi
+
           mkdir -p "$REPORT_DIR/helm"
-          helm template ci "$HELM_CHART" --namespace iac-scan "${values[@]}" > "$REPORT_DIR/helm/manifests.yaml"
-          failed=$(( failed + $(scan "$REPORT_DIR/helm" kubernetes checkov-helm) ))
+
+          helm template ci "$HELM_CHART" \
+            --namespace iac-scan \
+            "${values[@]}" \
+            > "$REPORT_DIR/helm/manifests.yaml"
+
+          helm_failed="$(scan "$REPORT_DIR/helm" "kubernetes" "checkov-helm")"
+
+          failed=$((failed + helm_failed))
         fi
         echo "failed=${failed}" >> "$GITHUB_OUTPUT"
-        echo "Checkov: **${failed}** check(s) fallido(s)" >> "$GITHUB_STEP_SUMMARY"
+
+        echo "Checkov: **${failed}** check(s) fallido(s)" \
+          >> "$GITHUB_STEP_SUMMARY"
+
+        echo "=== Generated reports ==="
+        find "$REPORT_DIR" -type f -print
 
     - name: Upload IaC reports
       if: ${{ always() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: iac-reports
-        path: .iac-reports/
-        if-no-files-found: ignore
+        path: ${{ github.workspace }}/.iac-reports/
+        if-no-files-found: warn
         retention-days: 30
 
     - name: Enforce IaC policy
@@ -81,4 +141,17 @@ runs:
       env:
         FAILED: ${{ steps.checkov.outputs.failed }}
       run: |
-        if (( FAILED > 0 )); then echo "::error::Checkov: ${FAILED} check(s) fallido(s). Revise el artefacto iac-reports."; exit 1; fi
+        set -euo pipefail
+
+        if [[ -z "$FAILED" ]]; then
+          echo "::error::No se obtuvo el resultado de Checkov."
+          exit 1
+        fi
+
+        if (( FAILED > 0 )); then
+          echo "::error::Checkov: ${FAILED} check(s) fallido(s)."
+          echo "Revisa el artefacto iac-reports."
+          exit 1
+        fi
+
+        echo "Checkov: todas las políticas fueron aprobadas."
