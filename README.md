@@ -1,170 +1,86 @@
 # mbco-devsecops-challenge-workflows
 
-Plataforma interna de automatización **DevSecOps** sobre GitHub Actions: reusable workflows, composite actions y plantillas que los repositorios de aplicación e infraestructura consumen por referencia versionada, sin copiar la lógica de sus pipelines.
+Plataforma DevSecOps sobre GitHub Actions. Ofrece **reusable workflows** (`workflow_call`) y **composite actions** versionados, que los repositorios consumidores combinan para armar sus pipelines. Cada workflow aplica su propio gate de seguridad, se autentica en Azure solo por OIDC y fija sus dependencias a SHA.
 
-> **Estado:** pre-release. Todavía no hay tags publicados (`v1.0.0` es la primera release prevista). `your-org` es un placeholder en toda la documentación: reemplácelo por el owner real del repositorio.
+## Consumidores
 
-## Problema que resuelve
+| Repositorio | Workflows de la plataforma que usa |
+|---|---|
+| [`mbco-devsecops-challenge-app`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-app) | `java-build`, `codeql`, `dependency-review`, `iac-scan`, `docker-build-push`, `helm-deploy` |
+| [`mbco-devsecops-challenge-infra`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-infra) | `iac-scan`, `terraform`, `aks-bootstrap` y la action `setup-terraform` |
 
-Cada equipo mantenía su propio YAML de CI/CD: lógica duplicada, controles de seguridad desiguales, credenciales de larga duración y pipelines que divergían con el tiempo. Esta plataforma centraliza la lógica y la seguridad. Cada consumidor declara solo sus parámetros.
+## Catálogo
 
-## Objetivos
-
-- **Un único lugar** para la lógica de build, escaneo, publicación, despliegue e IaC.
-- **Seguridad por defecto:** mínimo privilegio, OIDC, controles bloqueantes y referencias inmutables.
-- **Contratos estables y documentados**, versionados con SemVer.
-- **Compatibilidad con GitHub Free**, con alternativas documentadas a las funciones de pago.
-
-## Características
-
-- Build y tests Java/Maven, con Maven exacto opcional verificado por SHA-512.
-- SCA y detección de secretos (Trivy), escaneo IaC (Checkov) y escaneo de imagen con política por severidad.
-- La imagen se publica en ACR **solo si pasa los controles**, con salida del digest inmutable y SBOM CycloneDX.
-- Despliegue en AKS (manifiestos propios o Deployment endurecido generado), con diagnóstico y rollback automáticos.
-- Validación post-despliegue: rollout, réplicas listas y health check por port-forward o URL pública.
-- Terraform: fmt, validate, plan publicado y apply del plan guardado, opcional y con aprobación vía environment.
-- Autenticación con Azure exclusivamente por OIDC (Workload Identity Federation).
-- Validación automatizada de la propia plataforma: estructura, YAML, JSON, actionlint, contratos, seguridad y deriva de la documentación.
-
-## Arquitectura
-
-```mermaid
-flowchart LR
-  C["Repo consumidor"] -->|"uses: …@v1"| O["Orquestadores<br/>pull-request · build-scan-push<br/>deploy-validate · infra"]
-  O --> A["Atómicos<br/>java-build · security-scan · codeql · dependency-review<br/>docker-build-push · deploy-aks · aks-bootstrap<br/>validate-deployment · terraform-plan/apply"]
-  C -->|"uses: …/actions/x@v1"| CA["Composite actions"]
-  A -->|OIDC| AZ[("Azure: ACR · AKS · tfstate")]
-```
-
-Detalle, flujos y decisiones (ADR): [docs/architecture.md](docs/architecture.md).
-
-## Componentes
-
-### Reusable workflows (`.github/workflows/`)
-
-| Workflow | Tipo | Propósito |
+| Workflow | Etapa | Gate (bloquea si…) |
 |---|---|---|
-| `pull-request.yml` | Orquestador | Validación de PR: build + CodeQL + Dependency Review + IaC, sin credenciales cloud. |
-| `build-scan-push.yml` | Orquestador | Build → seguridad → imagen escaneada → push. Devuelve el digest. |
-| `deploy-validate.yml` | Orquestador | Despliegue en AKS + validación. |
-| `infra.yml` | Orquestador | Checkov → plan → apply opcional con aprobación. |
-| `java-build.yml` | Atómico | Build y tests Maven. |
-| `security-scan.yml` | Atómico | Trivy fs (SCA + secretos) y Checkov (incluido el chart Helm renderizado). |
-| `codeql.yml` | Atómico | SAST con CodeQL y gate por severidad. |
-| `dependency-review.yml` | Atómico | SCA de PR con Dependency Review. |
-| `docker-build-push.yml` | Atómico | Build, escaneo, SBOM, gate y push a ACR. |
-| `deploy-aks.yml` | Atómico | Despliegue en AKS (Helm por digest, manifiestos o generado) con rollback. |
-| `aks-bootstrap.yml` | Atómico | `kubectl get nodes`, Ingress NGINX (Helm) y namespace con Pod Security. |
-| `validate-deployment.yml` | Atómico | Rollout, pods, endpoints, HPA, curl vía Ingress y evidencias. |
-| `terraform-plan.yml` | Atómico | fmt/init/validate/plan y publicación del plan. |
-| `terraform-apply.yml` | Atómico | Apply del plan guardado. |
+| `java-build.yml` | Build + tests Maven | fallan la compilación o los tests |
+| `codeql.yml` | SAST | hay alertas de CodeQL con `security-severity >= 7.0` |
+| `dependency-review.yml` | SCA (PR) | el PR agrega dependencias con vulnerabilidades `high` o mayores |
+| `iac-scan.yml` | IaC (Checkov) | hay algún check fallido (Terraform, Dockerfile o chart Helm renderizado) |
+| `docker-build-push.yml` | Imagen → ACR | Trivy encuentra un CVE `CRITICAL`/`HIGH` con fix o un secreto. En ese caso **no se publica** |
+| `terraform.yml` | Plan → aprobación → apply | el plan falla. El apply exige un environment con aprobación |
+| `aks-bootstrap.yml` | Post-AKS | los nodos no están Ready, NGINX no queda operativo o no obtiene IP pública |
+| `helm-deploy.yml` | Deploy + E2E | falla el rollout (con rollback automático), los pods, endpoints o HPA no están OK, o no hay HTTP 200 con el contenido esperado |
 
-`platform-ci.yml` es el único workflow ejecutable de este repositorio y valida la plataforma. Contratos completos en [docs/reusable-workflows.md](docs/reusable-workflows.md).
+| Composite action | Uso |
+|---|---|
+| `actions/aks-connect` | Login OIDC + kubectl + kubelogin + Helm + contexto AKS (en `aks-bootstrap` y `helm-deploy`) |
+| `actions/setup-terraform` | Instala Terraform y ejecuta fmt/validate (en `terraform` y en el PR del repo infra) |
 
-### Composite actions (`actions/`)
-
-`setup-java`, `setup-terraform`, `trivy-scan`, `checkov-scan`, `docker-build-push` y `kubectl-setup`. Ver [docs/composite-actions.md](docs/composite-actions.md).
-
-### Workflow templates (`workflow-templates/`)
-
-`java-maven-ci` y `terraform-infra`. Ver [docs/workflow-templates.md](docs/workflow-templates.md).
-
-## Estructura del repositorio
-
-```text
-.github/workflows/      Reusable workflows (planos) + platform-ci.yml
-actions/<name>/         Composite actions (action.yml)
-workflow-templates/     Plantillas + .properties.json (formato del repo .github de una org)
-docs/                   Documentación de la plataforma
-examples/               Consumidores de ejemplo: java-maven, terraform-azure, aks-deployment
-scripts/                validate.sh, validate-structure.sh, check-contracts.py
-.claude/                Reglas, subagentes y skills para Claude Code
-```
-
-## Tecnologías
-
-GitHub Actions · Java 21 / Maven · Docker Buildx · Trivy · Checkov · Terraform (`azurerm`) · Azure Container Registry · Azure Kubernetes Service · Microsoft Entra ID (OIDC).
-
-## Requisitos
-
-- **Consumidor:** GitHub Actions habilitado, acceso al repositorio central y, para Azure, una identidad con federated credentials ([docs/azure-oidc.md](docs/azure-oidc.md)).
-- **Contribuidor:** `bash`, `python3` con PyYAML y `jq`. Recomendados: `actionlint` y `shellcheck`.
+Los inputs, secrets y outputs de cada uno están en [docs/reference.md](docs/reference.md).
 
 ## Uso
 
-### Reusable workflows
-
 ```yaml
 jobs:
-  release:
+  sast:
+    permissions:
+      contents: read
+      security-events: write
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/codeql.yml@v1
+
+  image:
     permissions:
       contents: read
       id-token: write
-    uses: your-org/mbco-devsecops-challenge-workflows/.github/workflows/build-scan-push.yml@v1
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/docker-build-push.yml@v1
     with:
-      image-name: hello-service
-      registry-url: ${{ vars.ACR_LOGIN_SERVER }}
+      registry: ${{ vars.ACR_LOGIN_SERVER }}
+      image-name: my-service
     secrets:
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 ```
 
-### Composite actions
+El llamador concede los permisos que indica la referencia y pasa los secretos uno por uno. `secrets: inherit` no se usa.
 
-```yaml
-steps:
-  - uses: actions/checkout@<sha> # v7
-    with:
-      persist-credentials: false
-  - uses: your-org/mbco-devsecops-challenge-workflows/actions/trivy-scan@v1
-    with:
-      target: .
+## Estándares
+
+- **Mínimo privilegio:** `permissions: {}` a nivel de workflow y permisos explícitos en cada job. `id-token: write` solo en los jobs que hablan con Azure.
+- **Azure solo por OIDC:** sin client secrets, credenciales de registry ni kubeconfig. AKS se usa con Entra ID + kubelogin.
+- **Supply chain:** las actions de terceros se fijan a `@<sha de 40> # vX.Y.Z` y las herramientas (Trivy, Checkov, Terraform, Helm, kubectl) a una versión exacta.
+- **Sin inyección:** los valores de `inputs`, `secrets` y `github.event` entran a los `run:` siempre por `env:`.
+- **Imágenes inmutables:** se publica por SHA del commit y se despliega por digest. `helm-deploy` rechaza tags.
+- **Gates con evidencia:** los reportes se suben como artefactos antes de aplicar el gate. No se usa `continue-on-error`.
+
+## Versionado
+
+SemVer con tags. Los consumidores usan el tag mayor móvil `@v1` y lo mueven en cada release compatible:
+
+```bash
+git tag v1.0.0
+git tag -f v1
+git push origin v1.0.0
+git push -f origin v1
 ```
 
-### Plantillas
-
-Copie las plantillas de `workflow-templates/` al repositorio `.github` de la organización para que aparezcan en *Actions → New workflow*, o cópielas directamente al consumidor.
-
-### Ejemplos de integración
-
-| Ejemplo | Demuestra |
-|---|---|
-| [examples/java-maven](examples/java-maven/) | Build, tests, seguridad, imagen, push a ACR y uso de outputs. |
-| [examples/terraform-azure](examples/terraform-azure/) | fmt/validate, Checkov, plan y apply con aprobación. |
-| [examples/aks-deployment](examples/aks-deployment/) | OIDC, kubectl, despliegue, validación, health checks y rollback. |
-
-Guía paso a paso: [docs/onboarding.md](docs/onboarding.md).
-
-## Versionamiento
-
-SemVer con un alias mayor móvil (`@v1`) y tags inmutables (`@v1.2.0`). En entornos regulados, fije la referencia por SHA. Ver [docs/versioning.md](docs/versioning.md) y [CHANGELOG.md](CHANGELOG.md).
-
-## Seguridad
-
-Mínimo privilegio, solo OIDC, sin `secrets: inherit`, acciones fijadas por SHA, inputs pasados por `env:` (sin inyección), gate antes de publicar y evidencias como artefactos. Ver [docs/security.md](docs/security.md), que incluye la matriz de compatibilidad con GitHub Free.
+Renombrar o quitar un input, volverlo obligatorio o pedir un permiso nuevo es un cambio **MAJOR**. Cada cambio se registra en [CHANGELOG.md](CHANGELOG.md).
 
 ## Validación
 
 ```bash
-./scripts/validate.sh            # local: lo que no esté instalado se marca SKIP
-./scripts/validate.sh --strict   # CI: actionlint obligatorio
+./scripts/validate.sh   # actionlint (+ shellcheck de los run:), shellcheck y scripts/check-contracts.py
 ```
 
-## Contribución
-
-Ver [CONTRIBUTING.md](CONTRIBUTING.md) y [docs/standards.md](docs/standards.md).
-
-## Troubleshooting
-
-Ver [docs/troubleshooting.md](docs/troubleshooting.md).
-
-## Roadmap
-
-- Publicar `v1.0.0` y automatizar la creación de releases y el movimiento del alias `v1`.
-- Pruebas end-to-end desde un repositorio consumidor contra infraestructura Azure de pruebas.
-- SAST (CodeQL donde el plan lo permita, o una alternativa open source).
-- Attestations de provenance y firma de imágenes.
-- Verificación GPG de Maven.
-- Dependabot para los pins de acciones de este repositorio.
-- Soporte de GHCR como registry además de ACR.
+Se ejecuta en `platform-ci.yml` en cada PR y push a `main`. El validador comprueba los pins, permisos e inyección, que los contratos de las actions se respeten, que cada action esté en uso y que todo esté documentado en `docs/reference.md`.

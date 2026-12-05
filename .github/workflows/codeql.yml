@@ -1,33 +1,21 @@
-# Reusable workflow: SAST con GitHub CodeQL (GitHub Advanced Security).
-# Sube los resultados a Code Scanning y aplica un gate propio por severidad de seguridad.
-# Contrato documentado en docs/reusable-workflows.md#codeql
+# SAST con GitHub CodeQL: publica en Code Scanning y bloquea por security-severity.
 name: CodeQL
 
 on:
   workflow_call:
     inputs:
       language:
-        description: Lenguaje de CodeQL (java-kotlin, javascript-typescript, python, ...).
+        description: Lenguaje de CodeQL (java-kotlin, python, javascript-typescript, ...). Se analiza con build-mode none.
         type: string
         required: false
         default: java-kotlin
-      build-mode:
-        description: "Modo de build de CodeQL: none, autobuild o manual (manual no está soportado por este workflow)."
-        type: string
-        required: false
-        default: none
-      java-version:
-        description: Versión de Java instalada para build-mode autobuild.
-        type: string
-        required: false
-        default: '21'
       queries:
-        description: Suites de consultas (security-extended, security-and-quality).
+        description: Suite de consultas (security-extended, security-and-quality).
         type: string
         required: false
         default: security-extended
       fail-on-severity:
-        description: "Bloquea si hay alertas con security-severity >= este umbral (CVSS: 9.0 critical, 7.0 high, 4.0 medium). 'none' = no bloquea."
+        description: Bloquea alertas con security-severity >= umbral (9.0 critical, 7.0 high, 4.0 medium).
         type: string
         required: false
         default: '7.0'
@@ -42,42 +30,18 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    defaults:
-      run:
-        shell: bash
     steps:
-      - name: Validate inputs
-        env:
-          BUILD_MODE: ${{ inputs.build-mode }}
-          THRESHOLD: ${{ inputs.fail-on-severity }}
-        run: |
-          set -euo pipefail
-          case "$BUILD_MODE" in none|autobuild) ;; *) echo "::error::build-mode inválido: '$BUILD_MODE' (none | autobuild)"; exit 1 ;; esac
-          [[ "$THRESHOLD" == "none" || "$THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::fail-on-severity inválido: '$THRESHOLD'"; exit 1; }
-
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Set up JDK
-        if: ${{ inputs.build-mode == 'autobuild' && inputs.language == 'java-kotlin' }}
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          java-version: ${{ inputs.java-version }}
-          distribution: temurin
-          cache: maven
-
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ inputs.language }}
-          build-mode: ${{ inputs.build-mode }}
+          build-mode: none
           queries: ${{ inputs.queries }}
-
-      - name: Autobuild
-        if: ${{ inputs.build-mode == 'autobuild' }}
-        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
 
       - name: Analyze
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
@@ -85,14 +49,15 @@ jobs:
           category: /language:${{ inputs.language }}
           output: ${{ runner.temp }}/codeql-results
 
+      # CodeQL no falla por sí mismo: se cruza cada resultado con la security-severity de su regla.
       - name: Enforce severity gate
+        shell: bash
         env:
           THRESHOLD: ${{ inputs.fail-on-severity }}
           RESULTS: ${{ runner.temp }}/codeql-results
         run: |
           set -euo pipefail
-          [[ "$THRESHOLD" == "none" ]] && { echo "Gate de CodeQL deshabilitado (fail-on-severity=none)"; exit 0; }
-          # Cruza cada resultado con la security-severity de su regla (driver o extensiones/query packs).
+          [[ "$THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::fail-on-severity inválido: '$THRESHOLD'"; exit 1; }
           count="$(jq -s --argjson t "$THRESHOLD" '
             [ .[].runs[] as $run
               | (($run.tool.driver.rules // []) + [ $run.tool.extensions[]?.rules[]? ]) as $rules
@@ -101,9 +66,5 @@ jobs:
               | . as $r
               | ([ $rules[] | select(.id == $r.ruleId) ][0].properties["security-severity"] // "0" | tonumber)
               | select(. >= $t) ] | length' "$RESULTS"/*.sarif)"
-          echo "### CodeQL" >> "$GITHUB_STEP_SUMMARY"
-          echo "Alertas con security-severity >= ${THRESHOLD}: **${count}** (detalle en Security > Code scanning)" >> "$GITHUB_STEP_SUMMARY"
-          if (( count > 0 )); then
-            echo "::error::CodeQL encontró ${count} alerta(s) con security-severity >= ${THRESHOLD}."
-            exit 1
-          fi
+          echo "CodeQL: **${count}** alerta(s) con security-severity >= ${THRESHOLD}" >> "$GITHUB_STEP_SUMMARY"
+          if (( count > 0 )); then echo "::error::CodeQL: ${count} alerta(s) >= ${THRESHOLD} (ver Security > Code scanning)"; exit 1; fi

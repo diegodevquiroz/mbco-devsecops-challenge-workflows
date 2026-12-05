@@ -1,31 +1,24 @@
 # CLAUDE.md
 
-Plataforma DevSecOps central sobre GitHub Actions. Otros repositorios consumen sus reusable workflows y composite actions por referencia versionada (`your-org/mbco-devsecops-challenge-workflows/...@v1`).
+Plataforma DevSecOps sobre GitHub Actions: reusable workflows en `.github/workflows/` (todos `workflow_call`, salvo `platform-ci.yml`) y composite actions en `actions/`. Los consumidores son `mbco-devsecops-challenge-app` y `mbco-devsecops-challenge-infra`, que referencian `@v1`.
 
-## Arquitectura (resumen)
+## Reglas
 
-- `.github/workflows/`: reusable workflows **planos** (sin subdirectorios). Orquestadores (`pull-request`, `build-scan-push`, `deploy-validate`, `infra`) que componen atómicos (`java-build`, `security-scan`, `docker-build-push`, `deploy-aks`, `validate-deployment`, `terraform-plan`, `terraform-apply`). `platform-ci.yml` es el único workflow ejecutable.
-- `actions/<name>/action.yml`: composite actions para jobs a medida. Los reusable workflows **no** las usan (ADR-003).
-- `workflow-templates/`: plantillas en el formato del repo `.github` de una organización (ADR-007).
-- `examples/`: consumidores de referencia. `docs/`: documentación (fuente de verdad de los contratos).
-
-## Reglas fundamentales
-
-1. No inventar funcionalidades, inputs, versiones ni SHAs: verificar contra el código o el upstream.
-2. Contratos (inputs/secrets/outputs/permisos) y `docs/` cambian en el mismo cambio; actualizar `CHANGELOG.md`.
-3. Seguridad: mínimo privilegio, solo OIDC, acciones de terceros fijadas por SHA, valores por `env:` y nunca `${{ }}` en `run:`, sin `secrets: inherit`.
-4. No ejecutar `terraform apply`/`destroy`, despliegues ni pushes sin autorización explícita.
-5. No afirmar que una validación pasó si no se ejecutó.
+1. **Simple y referenciado:** no agregar workflows, actions, inputs ni docs que ningún consumidor use. Antes de crear algo nuevo, evaluar si basta con un input en un workflow existente.
+2. **Contratos:** cada input lleva `description`, `type` y `required`, y los opcionales un `default` seguro. Los secretos se declaran en `secrets:` y nunca como input. Si cambia un contrato, actualizar en el mismo cambio `docs/reference.md`, `CHANGELOG.md` y los consumidores.
+3. **Seguridad:**
+   - `permissions: {}` arriba y permisos mínimos por job.
+   - Azure solo por OIDC.
+   - Actions de terceros fijadas con `@<sha40> # vX.Y.Z`, verificando el SHA con `git ls-remote`.
+   - Valores dinámicos siempre por `env:`, nunca `${{ }}` dentro de `run:`.
+   - `actions/checkout` con `persist-credentials: false`.
+   - Nunca `secrets: inherit` ni `pull_request_target`.
+4. **Composite actions dentro de workflows:** referenciarlas como `diegodevquiroz/mbco-devsecops-challenge-workflows/actions/<x>@v1`. Con `./`, la ruta apunta al repo del consumidor.
+5. **Jobs:** `runs-on: ubuntu-latest` y `timeout-minutes`. Los reportes se suben con `if: always()` antes del gate y los diagnósticos se ejecutan con `if: failure()`.
+6. **Sin acciones externas no autorizadas:** no ejecutar `terraform apply`, despliegues ni pushes sin autorización explícita. No afirmar que una validación pasó si no se ejecutó.
 
 ## Validación
 
 ```bash
-./scripts/validate.sh            # estructura, YAML, JSON, actionlint*, shellcheck*, contratos y docs
-./scripts/validate.sh --strict   # como en CI (actionlint obligatorio)
-python3 scripts/check-contracts.py
+./scripts/validate.sh
 ```
-
-## Reglas especializadas (se cargan por ruta)
-
-`.claude/rules/`: `github-actions.md`, `reusable-workflows.md`, `composite-actions.md`, `security.md`, `terraform.md`, `documentation.md`.
-Skills: `create-reusable-workflow`, `create-composite-action`, `validate-devsecops-platform`. Subagentes: `workflow-reviewer`, `security-auditor`.
