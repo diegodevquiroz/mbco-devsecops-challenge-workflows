@@ -5,11 +5,22 @@ Formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · versionad
 ## [Unreleased]
 
 ### Added
+- Reusable `gitops-promote`: escribe repositorio, tag y digest en el values del repo y abre un PR con un token de GitHub App (único secret, declarado y pasado explícitamente).
+- `release`: outputs `repository` y `tag`.
+- `aks-bootstrap`: input `argocd-apps-path` que aplica los manifiestos de Argo CD (Application) del repo que llama.
 - `aks-bootstrap`: input `ingress-dns-label` (anotación `azure-dns-label-name` en el Service de Ingress NGINX) y output `ingress-fqdn`, con validación de DNS y del puerto 80.
 - `aks-bootstrap`: input opcional `argocd-chart-version` que instala Argo CD (sin Dex ni Notifications), más `argocd-public` (UI en `/argocd` del Ingress) y `argocd-allowed-cidrs` (lista de IPs permitidas).
 - `aks-connect`: input `kubelogin-version` (fijado a `v0.2.22`), para no resolver `latest` con la API de GitHub.
 
+### Removed
+- Reusable `helm-deploy` y plantilla `deploy-aks`: las aplicaciones solo se despliegan con Argo CD (GitOps); ningún workflow hace `helm upgrade` de aplicaciones.
+
+### Changed
+- `release`: el tag de la imagen es el commit de 7 caracteres (antes, el SHA completo).
+- `check-contracts`: admite secrets declarados por el reusable y pasados uno a uno; sigue prohibido `secrets: inherit`.
+
 ### Fixed
+- `checkov-scan`: `directory: ''` omite el escaneo de directorio (antes escaneaba la raíz del workspace).
 - `terraform-apply`: el exit code 2 de `terraform plan -detailed-exitcode` (plan con cambios) ya no corta el step.
 
 ## [1.0.0] - sin publicar

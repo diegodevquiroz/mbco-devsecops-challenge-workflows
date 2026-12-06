@@ -1,9 +1,11 @@
-# Plantilla: copiar a .github/workflows/release.yml. Publica en ACR solo desde main (subject OIDC ref:refs/heads/main).
+# Plantilla: copiar a .github/workflows/release.yml. Publica en ACR solo desde main (subject OIDC ref:refs/heads/main)
+# con tag = commit de 7 caracteres y abre el PR de promoción GitOps (Argo CD despliega al mergearlo).
 name: Release
 
 on:
   push:
     branches: [main]
+    paths-ignore: [deploy/**] # el merge del PR de promoción no debe generar otra release # ajustar
 
 concurrency:
   group: release-${{ github.ref }}
@@ -24,3 +26,18 @@ jobs:
       azure-client-id: ${{ vars.AZURE_RELEASE_CLIENT_ID }}
       azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
       azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+  promote:
+    name: GitOps promote
+    needs: release
+    uses: diegodevquiroz/mbco-devsecops-challenge-workflows/.github/workflows/gitops-promote.yml@main
+    permissions:
+      contents: read
+    with:
+      values-file: deploy/deploy.yaml # ajustar
+      image-repository: ${{ needs.release.outputs.repository }}
+      image-tag: ${{ needs.release.outputs.tag }}
+      image-digest: ${{ needs.release.outputs.digest }}
+      app-client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+    secrets:
+      app-private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}

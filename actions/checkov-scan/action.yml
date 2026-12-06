@@ -4,7 +4,7 @@ description: Escanea IaC con Checkov y opcionalmente un chart Helm renderizado. 
 
 inputs:
   directory:
-    description: Directorio a escanear.
+    description: Directorio a escanear. Vacío = solo el chart Helm renderizado.
     required: false
     default: '.'
 
@@ -110,7 +110,10 @@ runs:
             fail "Helm is required when helm-chart is configured."
         fi
 
-        DIRECTORY="$(resolve_path "$DIRECTORY")"
+        # Vacío = sin escaneo de directorio (solo el chart Helm renderizado).
+        if [[ -n "$DIRECTORY" ]]; then
+          DIRECTORY="$(resolve_path "$DIRECTORY")"
+        fi
 
         # --------------------------------------------------------
         # Generic Checkov scan

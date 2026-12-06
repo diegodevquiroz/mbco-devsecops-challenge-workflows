@@ -3,6 +3,7 @@
 
 - Acciones de terceros fijadas por SHA de 40 caracteres; las propias (actions/ y reusable workflows), por tag.
 - Composite actions y reusable workflows propios: existen, reciben solo inputs declarados y todos los requeridos.
+- Secrets: nunca `secrets: inherit`; solo los declarados por el reusable, pasados uno a uno (Azure siempre por OIDC).
 - Workflows: `permissions: {}` arriba en los reusables, `timeout-minutes` en cada job,
   sin `secrets: inherit`, `write-all` ni `pull_request_target`.
 - Sin `${{ inputs|secrets|github.event }}` interpolado en `run:` (inyección): usar `env:`.
@@ -87,8 +88,8 @@ def check_workflow(path: Path, doc: dict) -> None:
         err(path, "los reusable workflows deben declarar 'permissions: {}' arriba")
     for job_id, job in (doc.get("jobs") or {}).items():
         ctx = f"job '{job_id}'"
-        if "secrets" in job:
-            err(path, f"{ctx}: no se pasan secrets a los reusables (IDs por inputs; Azure por OIDC)")
+        if job.get("secrets") == "inherit":
+            err(path, f"{ctx}: 'secrets: inherit' prohibido: pase solo los secrets declarados por el reusable")
         if "uses" in job:
             own = OWN_WORKFLOW_RE.match(job["uses"])
             if not own:
@@ -100,6 +101,8 @@ def check_workflow(path: Path, doc: dict) -> None:
                 err(path, f"{ctx}: el reusable '{name}' no existe")
             else:
                 check_contract(path, ctx, "workflow", name, reusables[name].get("inputs") or {}, job.get("with") or {})
+                given = job.get("secrets") if isinstance(job.get("secrets"), dict) else {}
+                check_contract(path, ctx, "workflow (secret)", name, reusables[name].get("secrets") or {}, given)
             if "permissions" not in job:
                 err(path, f"{ctx}: declare los permisos mínimos del reusable")
         elif "timeout-minutes" not in job:
@@ -129,7 +132,7 @@ for title, contract in documented:
     if not re.search(rf"^#+ `?{re.escape(title)}`?\s*$", text, re.M):
         err(readme, f"no documenta {title}")
         continue
-    for kind in ("inputs", "outputs"):
+    for kind in ("inputs", "outputs", "secrets"):
         for key in contract.get(kind) or {}:
             if f"`{key}`" not in text:
                 err(readme, f"{title}: '{key}' no documentado")

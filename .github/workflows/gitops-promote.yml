@@ -1,0 +1,134 @@
+# Promoción GitOps: escribe la imagen publicada (repositorio, tag y digest) en el archivo de values del repo que
+# llama y abre un PR. Aprobar y mergear el PR es la aprobación del despliegue; Argo CD sincroniza desde main.
+# El PR se abre con un token de GitHub App (no GITHUB_TOKEN) para que dispare el CI requerido por la protección de main.
+name: GitOps Promote
+
+on:
+  workflow_call:
+    inputs:
+      values-file:
+        description: Archivo de values del repo que llama donde se escribe la imagen (claves image.repository, image.tag, image.digest).
+        type: string
+        required: true
+      image-repository:
+        description: Repositorio de la imagen (registry/name), salida repository de release.
+        type: string
+        required: true
+      image-tag:
+        description: Tag de la imagen (commit de 7 caracteres), salida tag de release.
+        type: string
+        required: true
+      image-digest:
+        description: Digest sha256 de la imagen, salida digest de release.
+        type: string
+        required: true
+      app-client-id:
+        description: Client ID de la GitHub App que abre el PR (GitHub Variable).
+        type: string
+        required: true
+      base-branch:
+        description: Rama destino del PR.
+        type: string
+        required: false
+        default: main
+    secrets:
+      app-private-key:
+        description: Clave privada de la GitHub App (GitHub Secret). Solo se usa para emitir un token de corta duración.
+        required: true
+    outputs:
+      pr-url:
+        description: URL del PR de promoción (vacío si la imagen ya estaba en el archivo de values).
+        value: ${{ jobs.promote.outputs.pr-url }}
+
+permissions: {}
+
+jobs:
+  promote:
+    name: Open promotion PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      pr-url: ${{ steps.pr.outputs.url }}
+    env:
+      VALUES_FILE: ${{ inputs.values-file }}
+      REPO: ${{ inputs.image-repository }}
+      TAG: ${{ inputs.image-tag }}
+      DIGEST: ${{ inputs.image-digest }}
+      BASE: ${{ inputs.base-branch }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$REPO" =~ ^[a-z0-9]+\.azurecr\.io/[a-z0-9]+([._/-][a-z0-9]+)*$ ]] || { echo "::error::image-repository inválido: '$REPO'"; exit 1; }
+          [[ "$TAG" =~ ^[0-9a-f]{7}$ ]] || { echo "::error::image-tag debe ser un commit de 7 caracteres: '$TAG'"; exit 1; }
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::image-digest inválido: '$DIGEST'"; exit 1; }
+          [[ "$VALUES_FILE" =~ ^[A-Za-z0-9_./-]+\.ya?ml$ && "$VALUES_FILE" != *..* ]] || { echo "::error::values-file inválido: '$VALUES_FILE'"; exit 1; }
+          [[ "$BASE" =~ ^[A-Za-z0-9_./-]+$ ]] || { echo "::error::base-branch inválido: '$BASE'"; exit 1; }
+
+      # Token de instalación de corta duración, limitado a este repo y a contents/pull-requests.
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base-branch }}
+          persist-credentials: false
+
+      - name: Write image to values file
+        id: values
+        run: |
+          set -euo pipefail
+          [[ -f "$VALUES_FILE" ]] || { echo "::error::No existe ${VALUES_FILE}"; exit 1; }
+          yq -i '.image.repository = strenv(REPO) | .image.tag = strenv(TAG) | .image.digest = strenv(DIGEST)' "$VALUES_FILE"
+          if git diff --quiet -- "$VALUES_FILE"; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "La imagen ${REPO}:${TAG}@${DIGEST} ya está en ${VALUES_FILE}" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff -- "$VALUES_FILE"
+          fi
+
+      - name: Push branch and open PR
+        id: pr
+        if: ${{ steps.values.outputs.changed == 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          branch="gitops/promote-${TAG}"
+          title="deploy: ${REPO##*/}:${TAG}"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -m "$title" -m "Imagen: ${REPO}:${TAG}@${DIGEST}" -m "Release: ${RUN_URL}" -- "$VALUES_FILE"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          url="$(gh pr list --head "$branch" --base "$BASE" --state open --json url --jq '.[0].url // ""')"
+          if [[ -z "$url" ]]; then
+            body="$(printf '%s\n' \
+              "Promoción GitOps generada por Release. Al mergear, Argo CD despliega esta imagen." "" \
+              "| | |" "|---|---|" \
+              "| Values | \`${VALUES_FILE}\` |" \
+              "| Imagen | \`${REPO}:${TAG}\` |" \
+              "| Digest | \`${DIGEST}\` |" \
+              "| Commit | \`${GITHUB_SHA}\` |" \
+              "| Release | ${RUN_URL} |" "" \
+              "El escaneo Trivy y el SBOM están en los artefactos de esa ejecución.")"
+            url="$(gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body")"
+          fi
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          echo "### Promoción GitOps: ${url}" >> "$GITHUB_STEP_SUMMARY"

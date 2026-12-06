@@ -1,5 +1,5 @@
 # Release de una imagen de contenedor: build + tests -> build de imagen -> Trivy (gate) + SBOM -> push a ACR (OIDC)
-# -> metadatos de release (imagen por digest, commit y trazabilidad) para que el despliegue no use tags.
+# -> metadatos de release. Tag = commit de 7 caracteres (legible); el despliegue usa además el digest (inmutable).
 # Sin environment: el subject OIDC es la rama (p. ej. ref:refs/heads/main), federado solo a la identidad con AcrPush.
 name: Release
 
@@ -53,6 +53,12 @@ on:
       digest:
         description: Digest sha256 de la imagen publicada.
         value: ${{ jobs.image.outputs.digest }}
+      repository:
+        description: Repositorio de la imagen en el registry (registry/name), sin tag ni digest.
+        value: ${{ jobs.image.outputs.repository }}
+      tag:
+        description: Tag publicado (commit de 7 caracteres).
+        value: ${{ jobs.image.outputs.tag }}
 
 permissions: {}
 
@@ -86,11 +92,23 @@ jobs:
     outputs:
       image: ${{ steps.push.outputs.image }}
       digest: ${{ steps.push.outputs.digest }}
+      repository: ${{ steps.tag.outputs.repository }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Compute image tag
+        id: tag
+        shell: bash
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+        run: |
+          set -euo pipefail
+          { echo "tag=${GITHUB_SHA::7}"; echo "repository=${REGISTRY}/${IMAGE_NAME}"; } >> "$GITHUB_OUTPUT"
 
       - name: Build, scan and push
         id: push
@@ -98,6 +116,7 @@ jobs:
         with:
           registry: ${{ inputs.registry }}
           image-name: ${{ inputs.image-name }}
+          image-tag: ${{ steps.tag.outputs.tag }}
           dockerfile: ${{ inputs.dockerfile }}
           severity: ${{ inputs.severity }}
           client-id: ${{ inputs.azure-client-id }}
@@ -124,8 +143,8 @@ jobs:
           cat release/release-metadata.json
           {
             echo "### Imagen publicada"
-            echo "- Digest (se despliega este): \`${IMAGE}\`"
-            echo "- Tag informativo: \`${TAG}\`"
+            echo "- Tag: \`${TAG}\`"
+            echo "- Digest (lo que se despliega): \`${IMAGE}\`"
             echo "- Commit: \`${GITHUB_SHA}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 

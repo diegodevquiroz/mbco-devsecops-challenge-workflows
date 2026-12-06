@@ -6,27 +6,26 @@ Plataforma DevSecOps corporativa sobre GitHub Actions. Ofrece **reusable workflo
 - Azure se autentica solo por OIDC.
 - Las dependencias van fijadas a SHA.
 
-Consumidores de referencia: [`mbco-devsecops-challenge-app`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-app) (CI, release y deploy) y [`mbco-devsecops-challenge-infra`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-infra) (Terraform y bootstrap de AKS, ejecución manual).
+Consumidores de referencia: [`mbco-devsecops-challenge-app`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-app) (CI, release y promoción GitOps) y [`mbco-devsecops-challenge-infra`](https://github.com/diegodevquiroz/mbco-devsecops-challenge-infra) (Terraform y bootstrap de AKS, ejecución manual).
 
 ## Arquitectura de la plataforma
 
 ```mermaid
 flowchart LR
   subgraph CONSUMER[Repos consumidores]
-    C1[ci.yml] & C2[release.yml] & C3[deploy-production.yml]
+    C1[ci.yml] & C2[release.yml]
     C4[infra.yml · repo infra]
   end
   subgraph PLATFORM[mbco-devsecops-challenge-workflows @main]
     W1[ci.yml] --> A1[maven-build] & A2[checkov-scan]
     W2[release.yml] --> A1 & A3[docker-build-push]
-    W3[helm-deploy.yml] --> A4[aks-connect]
-    W5[aks-bootstrap.yml] --> A4
+    W6[gitops-promote.yml]
+    W5[aks-bootstrap.yml] --> A4[aks-connect]
     W4[terraform-apply.yml] --> A5[setup-terraform]
     T[workflows-template/] -. copiar y ajustar .-> CONSUMER
   end
   C1 --> W1
-  C2 --> W2
-  C3 --> W3
+  C2 --> W2 & W6
   C4 --> W4 & W5
 ```
 
@@ -38,6 +37,7 @@ scripts/             validate.sh + check-contracts.py
 ```
 
 **Principios:**
+- **Sin despliegues desde Actions:** las aplicaciones las despliega Argo CD desde Git (*pull*). La plataforma construye, escanea, publica y abre el PR de promoción; ningún reusable hace `helm upgrade` ni `kubectl apply` de aplicaciones (`aks-bootstrap` solo instala componentes de clúster).
 - **Sin lógica de microservicio:** nombres de app, clúster, rutas e IDs llegan por inputs.
 - **Checkout del consumidor:** los reusables hacen checkout de `github.repository`, que en un `workflow_call` es el repo que llama. Así leen su código, Dockerfile, chart o Terraform.
 - **Sin duplicación:** la lógica vive en los reusables y las actions; las plantillas solo pasan inputs.
@@ -50,7 +50,7 @@ scripts/             validate.sh + check-contracts.py
 |---|---|---|---|
 | `ci.yml` | CI de PR y `main` | `build`, `sast`, `sca`, `secrets`, `iac` en paralelo | Fallan los tests; CodeQL tiene alertas con `security-severity >=` umbral; Dependency Review encuentra vulnerabilidades `>=` severidad; Trivy detecta un secreto; Checkov tiene un check fallido |
 | `release.yml` | Imagen → ACR | `build` → `image` | Trivy encuentra un CVE `CRITICAL`/`HIGH` con fix o un secreto. En ese caso la imagen **no se publica** |
-| `helm-deploy.yml` | Despliegue | `deploy` (en el environment indicado) | La imagen no viene por digest, el rollout falla (rollback automático) o falla el E2E: pods, endpoints, HPA, Ingress, HTTP 200 y contenido |
+| `gitops-promote.yml` | Promoción GitOps | `promote` | Inputs inválidos o falta el archivo de values. Abre un PR; Argo CD despliega al mergearlo |
 | `terraform-apply.yml` | Infraestructura | `validate` → `plan` → `apply` | Fallan fmt, validate o plan. Apply y destroy esperan la aprobación de `apply-environment` |
 | `aks-bootstrap.yml` | Post-AKS | `bootstrap` | No hay acceso al clúster, falla Ingress NGINX o Argo CD, o falta la IP pública |
 
@@ -58,7 +58,6 @@ Artefactos que generan:
 - `java-test-results` (ci y release).
 - `iac-reports` y `secret-reports` (ci).
 - `image-reports` con Trivy y SBOM, y `release-metadata` (release).
-- `deployment-evidence` (helm-deploy).
 
 **`terraform-apply` por `action`:**
 
@@ -78,12 +77,12 @@ El plan binario se guarda en el storage del state, en el contenedor `tfplan`, po
 | `maven-build` | `ci`, `release` | JDK Temurin, Maven exacto verificado por SHA-512, `mvn verify`, reportes |
 | `checkov-scan` | `ci` | Checkov sobre el repo y el chart Helm renderizado, reportes JSON/SARIF y gate |
 | `docker-build-push` | `release` | Build, Trivy, SBOM, gate, `az acr login` OIDC, push y digest |
-| `aks-connect` | `helm-deploy`, `aks-bootstrap` | `azure/login` OIDC, kubectl, kubelogin, Helm y contexto AKS (Entra ID + Azure RBAC) |
+| `aks-connect` | `aks-bootstrap` | `azure/login` OIDC, kubectl, kubelogin, Helm y contexto AKS (Entra ID + Azure RBAC) |
 | `setup-terraform` | `terraform-apply` | Terraform exacto y, opcionalmente, `fmt -check` + `validate` |
 
 ## Inputs y outputs
 
-Los IDs de Azure (`azure-client-id`, `azure-tenant-id`, `azure-subscription-id`) son **inputs** y vienen de GitHub Variables del consumidor. No son secretos: con OIDC no hay credencial que proteger. Ningún reusable declara `secrets:`.
+Los IDs de Azure (`azure-client-id`, `azure-tenant-id`, `azure-subscription-id`) son **inputs** y vienen de GitHub Variables del consumidor. No son secretos: con OIDC no hay credencial que proteger. El único secret de la plataforma es la clave de la GitHub App de `gitops-promote.yml`, que se declara y se pasa explícitamente (nunca `secrets: inherit`).
 
 ### `ci.yml`
 
@@ -117,30 +116,31 @@ Los IDs de Azure (`azure-client-id`, `azure-tenant-id`, `azure-subscription-id`)
 |---|---|
 | `image` | Imagen publicada por digest (registry/name@sha256:...). |
 | `digest` | Digest sha256 de la imagen publicada. |
+| `repository` | Repositorio de la imagen en el registry (registry/name), sin tag ni digest. |
+| `tag` | Tag publicado (commit de 7 caracteres). |
 
-### `helm-deploy.yml`
+### `gitops-promote.yml`
+
+Escribe la imagen publicada en el archivo de values del repo y abre un PR (rama `gitops/promote-<tag>`). Mergear el PR es la aprobación del despliegue: Argo CD sincroniza desde `main`. Usa un token de GitHub App de corta duración (solo `contents` y `pull-requests` del repo) porque un PR abierto con `GITHUB_TOKEN` no dispara el CI requerido por la protección de `main`.
 
 | Input | Requerido | Default | Descripción |
 |---|---|---|---|
-| `aks-cluster-name` | sí | — | Nombre del clúster AKS. |
-| `aks-resource-group` | sí | — | Resource group del clúster AKS. |
-| `namespace` | sí | — | Namespace destino (debe existir; lo crea aks-bootstrap). |
-| `chart-path` | sí | — | Ruta del chart en el repo consumidor. |
-| `release-name` | sí | — | Nombre del release (y de sus recursos). |
-| `image` | sí | — | Imagen por digest (registry/name@sha256:...). Se rechazan tags. |
-| `ref` | no | `''` | Commit del repo consumidor cuyo chart se despliega. Vacío = github.sha. |
-| `environment` | sí | — | GitHub Environment del despliegue (required reviewers). |
-| `ingress-path` | no | `/` | Ruta solicitada a través del Ingress en la validación E2E. |
-| `expected-content` | no | `''` | Texto que debe contener la respuesta HTTP 200 vía Ingress. Vacío = solo se valida el código. |
-| `timeout-seconds` | no | `300` | Timeout del rollout y de cada validación. |
-| `values-file` | no | `''` | Archivo de valores adicional del entorno, relativo al repo (p. ej. values-production.yaml). Vacío = solo values.yaml. |
-| `azure-client-id` | sí | — | Client ID de la identidad federada (AKS Cluster User + AKS RBAC Writer en el namespace). |
-| `azure-tenant-id` | sí | — | Tenant ID de Entra ID. |
-| `azure-subscription-id` | sí | — | Suscripción del clúster. |
+| `values-file` | sí | — | Archivo de values del repo que llama donde se escribe la imagen (claves image.repository, image.tag, image.digest). |
+| `image-repository` | sí | — | Repositorio de la imagen (registry/name), salida repository de release. |
+| `image-tag` | sí | — | Tag de la imagen (commit de 7 caracteres), salida tag de release. |
+| `image-digest` | sí | — | Digest sha256 de la imagen, salida digest de release. |
+| `app-client-id` | sí | — | Client ID de la GitHub App que abre el PR (GitHub Variable). |
+| `base-branch` | no | `main` | Rama destino del PR. |
+
+| Secret | Requerido | Descripción |
+|---|---|---|
+| `app-private-key` | sí | Clave privada de la GitHub App (GitHub Secret). Solo se usa para emitir un token de corta duración. |
 
 | Output | Descripción |
 |---|---|
-| `endpoint` | URL pública validada. |
+| `pr-url` | URL del PR de promoción (vacío si la imagen ya estaba en el archivo de values). |
+
+**GitHub App** (una por organización o usuario): permisos de repositorio *Contents: Read and write* y *Pull requests: Read and write*, instalada solo en los repos que promueven. En cada repo: variable `GITOPS_APP_CLIENT_ID` y secret `GITOPS_APP_PRIVATE_KEY`.
 
 ### `terraform-apply.yml`
 
@@ -172,6 +172,7 @@ Los IDs de Azure (`azure-client-id`, `azure-tenant-id`, `azure-subscription-id`)
 | `ingress-nginx-chart-version` | no | `4.15.1` | Versión del chart ingress-nginx. |
 | `ingress-dns-label` | no | `''` | DNS label de Azure para la IP pública del Ingress (<label>.<región>.cloudapp.azure.com). Único en la región. Vacío = sin FQDN. |
 | `argocd-chart-version` | no | `''` | Versión del chart argo-cd a instalar en el namespace argocd. Vacío = no instalar Argo CD. |
+| `argocd-apps-path` | no | `''` | Directorio del repo que llama con el gobierno de Argo CD (Namespace, AppProject, Application raíz) a aplicar tras instalarlo. Vacío = ninguno. |
 | `argocd-public` | no | `false` | Publica la UI de Argo CD en http(s)://<IP del Ingress>/argocd a través de Ingress NGINX. false = solo port-forward. |
 | `argocd-allowed-cidrs` | no | `''` | CIDRs con acceso a la UI pública de Argo CD, separados por coma (p. ej. 203.0.113.10/32). Vacío = cualquier IP. |
 | `timeout-seconds` | no | `600` | Timeout de cada verificación en segundos. |
@@ -201,7 +202,7 @@ Escanea IaC con Checkov (Terraform, Dockerfile, ...) y, opcionalmente, un chart 
 
 | Input | Requerido | Default | Descripción |
 |---|---|---|---|
-| `directory` | no | `.` | Directorio a escanear. |
+| `directory` | no | `.` | Directorio a escanear. Vacío = solo el chart Helm renderizado. |
 | `framework` | no | `''` | Frameworks de Checkov separados por coma (terraform, dockerfile, ...). Vacío = autodetección. |
 | `helm-chart` | no | `''` | Chart Helm a renderizar (helm template) y escanear con el framework kubernetes. Vacío = omitir. |
 | `helm-values-file` | no | `''` | Archivo de valores para renderizar el chart. Vacío = values.yaml del chart. |
@@ -268,7 +269,7 @@ Todos los reusables declaran `permissions: {}` arriba. El caller debe conceder, 
 |---|---|---|
 | `ci.yml` | `contents: read`, `security-events: write` | Publicar CodeQL en Code Scanning |
 | `release.yml` | `contents: read`, `id-token: write` | Token OIDC para ACR |
-| `helm-deploy.yml` | `contents: read`, `id-token: write` | Token OIDC para AKS |
+| `gitops-promote.yml` | `contents: read` | Checkout; las escrituras usan el token de la GitHub App |
 | `terraform-apply.yml` | `contents: read`, `id-token: write` | Token OIDC para Terraform y el storage del state (no se usa en `validate`) |
 | `aks-bootstrap.yml` | `contents: read`, `id-token: write` | Token OIDC para AKS |
 
@@ -284,7 +285,7 @@ Además:
 | Actions de terceros | SHA de 40 caracteres con comentario `# vX.Y.Z` (`actions/*`, `azure/*`, `docker/*`, `github/codeql-action`, `hashicorp/setup-terraform`, `aquasecurity/setup-trivy`, `actions/dependency-review-action`) |
 | Herramientas | Trivy `v0.76.2`, Checkov `3.4.14`, Terraform `1.17.2`, kubectl `v1.37.3`, kubelogin `v0.2.22`, Helm `v4.3.2`, ingress-nginx chart `4.15.1`, argo-cd chart (input del consumidor; referencia `10.20.4`), Maven exacto (input) |
 | Azure | Identidades con federated credentials y roles creados por el repo de infraestructura (ver su `bootstrap/bootstrap.sh`) |
-| GitHub | Environments con *Required reviewers* para apply y deploy; GHAS (CodeQL, Dependency Review, Secret Scanning) en el consumidor |
+| GitHub | Environments con *Required reviewers* para apply; GHAS (CodeQL, Dependency Review, Secret Scanning) en el consumidor |
 
 ## Versionado
 
@@ -306,11 +307,10 @@ git push origin v1.0.0 && git push -f origin v1
 | Plantilla | Reusable | Identidad / Variables |
 |---|---|---|
 | `ci.yml` | `ci.yml` | Ninguna |
-| `build-scan-push.yml` | `release.yml` | `AZURE_RELEASE_CLIENT_ID`, `ACR_LOGIN_SERVER` |
-| `deploy-aks.yml` | `helm-deploy.yml` | `AZURE_DEPLOY_CLIENT_ID`, `ACR_LOGIN_SERVER` |
+| `build-scan-push.yml` | `release.yml` + `gitops-promote.yml` | `AZURE_RELEASE_CLIENT_ID`, `ACR_LOGIN_SERVER`, `GITOPS_APP_CLIENT_ID` y secret `GITOPS_APP_PRIVATE_KEY` |
 | `terraform-apply.yml` | `terraform-apply.yml` + `aks-bootstrap.yml` | `AZURE_INFRA_CLIENT_ID`, `TFSTATE_*` |
 
-Todas usan además `AZURE_TENANT_ID` y `AZURE_SUBSCRIPTION_ID`. Ejemplo mínimo:
+Las que usan Azure añaden `AZURE_TENANT_ID` y `AZURE_SUBSCRIPTION_ID`. Ejemplo mínimo:
 
 ```yaml
 jobs:

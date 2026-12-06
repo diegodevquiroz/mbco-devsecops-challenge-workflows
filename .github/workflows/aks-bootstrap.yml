@@ -32,6 +32,11 @@ on:
         type: string
         required: false
         default: ''
+      argocd-apps-path:
+        description: Directorio del repo que llama con el gobierno de Argo CD (Namespace, AppProject, Application raíz) a aplicar tras instalarlo. Vacío = ninguno.
+        type: string
+        required: false
+        default: ''
       argocd-public:
         description: Publica la UI de Argo CD en http(s)://<IP del Ingress>/argocd a través de Ingress NGINX. false = solo port-forward.
         type: boolean
@@ -95,6 +100,12 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Checkout
+        if: ${{ inputs.argocd-apps-path != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Connect to AKS
         uses: diegodevquiroz/mbco-devsecops-challenge-workflows/actions/aks-connect@main
         with:
@@ -190,6 +201,7 @@ jobs:
                             name: http
           MANIFEST
 
+      # Después del namespace de la app: los Application apuntan a él y Argo CD no lo crea.
       - name: Create application namespace
         run: |
           set -euo pipefail
@@ -198,6 +210,16 @@ jobs:
           kubectl label namespace "$NAMESPACE" --overwrite \
             pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted
 
+      - name: Register Argo CD applications
+        if: ${{ inputs.argocd-chart-version != '' && inputs.argocd-apps-path != '' }}
+        env:
+          APPS_PATH: ${{ inputs.argocd-apps-path }}
+        run: |
+          set -euo pipefail
+          [[ "$APPS_PATH" =~ ^[A-Za-z0-9_./-]+$ && "$APPS_PATH" != *..* && -d "$APPS_PATH" ]] || { echo "::error::argocd-apps-path inválido o inexistente: '$APPS_PATH'"; exit 1; }
+          kubectl apply -n argocd -f "$APPS_PATH"
+          kubectl get applications -n argocd
+
       - name: Validate installed components
         id: validate
         env:
@@ -205,6 +227,7 @@ jobs:
           ARGOCD_PUBLIC: ${{ inputs.argocd-public }}
           ARGOCD_ALLOWED_CIDRS: ${{ inputs.argocd-allowed-cidrs }}
           DNS_LABEL: ${{ inputs.ingress-dns-label }}
+          ARGOCD_APPS_PATH: ${{ inputs.argocd-apps-path }}
         run: |
           set -euo pipefail
           kubectl get service -n ingress-nginx ingress-nginx-controller -o wide
@@ -256,6 +279,9 @@ jobs:
             echo "- Namespace \`${NAMESPACE}\`: Pod Security restricted"
             if [[ -n "$ARGOCD_CHART_VERSION" ]]; then
               if [[ "$ARGOCD_PUBLIC" == true ]]; then access="UI pública en https://${fqdn:-$ip}/argocd (CIDRs: ${ARGOCD_ALLOWED_CIDRS:-cualquiera})"; else access="UI solo por port-forward"; fi
+              if [[ -n "$ARGOCD_APPS_PATH" ]]; then
+                echo "- Argo CD Applications: $(kubectl get applications -n argocd -o jsonpath='{range .items[*]}{.metadata.name} ({.status.sync.status}/{.status.health.status}) {end}')"
+              fi
               echo "- Argo CD: $(helm list -n argocd -f '^argocd$' -o json | jq -r '.[0].app_version') (chart ${ARGOCD_CHART_VERSION}), ${access}"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -268,3 +294,4 @@ jobs:
           kubectl get events -n ingress-nginx --sort-by=.lastTimestamp | tail -n 30 || true
           helm history ingress-nginx -n ingress-nginx || true
           kubectl get pods -n argocd -o wide 2>/dev/null || true
+          kubectl get applications -n argocd 2>/dev/null || true
