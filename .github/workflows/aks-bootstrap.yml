@@ -164,9 +164,10 @@ jobs:
           fi
           args=(--set dex.enabled=false --set notifications.enabled=false)
           if [[ "$PUBLIC" == true ]]; then
+            # UI en la raíz del host: rootpath y basehref vacíos. Con "/" argocd-server responde 404 en todas las rutas.
             args+=(--set-string 'configs.params.server\.insecure=true'
-                   --set-string 'configs.params.server\.rootpath=/'
-                   --set-string 'configs.params.server\.basehref=/')
+                   --set-string 'configs.params.server\.rootpath='
+                   --set-string 'configs.params.server\.basehref=')
           fi
           helm repo add argo https://argoproj.github.io/argo-helm --force-update
           helm upgrade --install argocd argo/argo-cd \
