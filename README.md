@@ -170,6 +170,7 @@ Los IDs de Azure (`azure-client-id`, `azure-tenant-id`, `azure-subscription-id`)
 | `aks-resource-group` | sí | — | Resource group del clúster AKS. |
 | `namespace` | sí | — | Namespace de la aplicación a crear. |
 | `ingress-nginx-chart-version` | no | `4.15.1` | Versión del chart ingress-nginx. |
+| `ingress-dns-label` | no | `''` | DNS label de Azure para la IP pública del Ingress (<label>.<región>.cloudapp.azure.com). Único en la región. Vacío = sin FQDN. |
 | `argocd-chart-version` | no | `''` | Versión del chart argo-cd a instalar en el namespace argocd. Vacío = no instalar Argo CD. |
 | `argocd-public` | no | `false` | Publica la UI de Argo CD en http(s)://<IP del Ingress>/argocd a través de Ingress NGINX. false = solo port-forward. |
 | `argocd-allowed-cidrs` | no | `''` | CIDRs con acceso a la UI pública de Argo CD, separados por coma (p. ej. 203.0.113.10/32). Vacío = cualquier IP. |
@@ -182,6 +183,7 @@ Los IDs de Azure (`azure-client-id`, `azure-tenant-id`, `azure-subscription-id`)
 | Output | Descripción |
 |---|---|
 | `ingress-ip` | IP pública del LoadBalancer de Ingress NGINX. |
+| `ingress-fqdn` | FQDN de Azure de la IP pública del Ingress, leído del recurso (vacío sin ingress-dns-label). |
 
 ### `actions/maven-build`
 

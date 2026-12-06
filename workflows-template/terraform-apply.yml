@@ -51,6 +51,7 @@ jobs:
       aks-cluster-name: my-aks # ajustar
       aks-resource-group: my-rg # ajustar
       namespace: my-namespace # ajustar
+      ingress-dns-label: '' # ajustar: p. ej. my-app -> my-app.<región>.cloudapp.azure.com
       argocd-chart-version: 10.20.4 # Argo CD v3.6.4; vacío = sin Argo CD
       argocd-public: false # ajustar: true publica la UI en /argocd del Ingress
       argocd-allowed-cidrs: '' # ajustar: CIDRs permitidos; vacío = cualquier IP

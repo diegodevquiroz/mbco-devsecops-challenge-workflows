@@ -5,6 +5,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) · versionad
 ## [Unreleased]
 
 ### Added
+- `aks-bootstrap`: input `ingress-dns-label` (anotación `azure-dns-label-name` en el Service de Ingress NGINX) y output `ingress-fqdn`, con validación de DNS y del puerto 80.
 - `aks-bootstrap`: input opcional `argocd-chart-version` que instala Argo CD (sin Dex ni Notifications), más `argocd-public` (UI en `/argocd` del Ingress) y `argocd-allowed-cidrs` (lista de IPs permitidas).
 - `aks-connect`: input `kubelogin-version` (fijado a `v0.2.22`), para no resolver `latest` con la API de GitHub.
 

@@ -22,6 +22,11 @@ on:
         type: string
         required: false
         default: 4.15.1
+      ingress-dns-label:
+        description: DNS label de Azure para la IP pública del Ingress (<label>.<región>.cloudapp.azure.com). Único en la región. Vacío = sin FQDN.
+        type: string
+        required: false
+        default: ''
       argocd-chart-version:
         description: Versión del chart argo-cd a instalar en el namespace argocd. Vacío = no instalar Argo CD.
         type: string
@@ -62,6 +67,9 @@ on:
       ingress-ip:
         description: IP pública del LoadBalancer de Ingress NGINX.
         value: ${{ jobs.bootstrap.outputs.ingress-ip }}
+      ingress-fqdn:
+        description: FQDN de Azure de la IP pública del Ingress, leído del recurso (vacío sin ingress-dns-label).
+        value: ${{ jobs.bootstrap.outputs.ingress-fqdn }}
 
 permissions: {}
 
@@ -79,6 +87,7 @@ jobs:
       id-token: write
     outputs:
       ingress-ip: ${{ steps.validate.outputs.ip }}
+      ingress-fqdn: ${{ steps.validate.outputs.fqdn }}
     env:
       NAMESPACE: ${{ inputs.namespace }}
       TIMEOUT: ${{ inputs.timeout-seconds }}
@@ -101,17 +110,27 @@ jobs:
           kubectl get nodes -o wide
           kubectl wait node --all --for=condition=Ready --timeout="${TIMEOUT}s"
 
+      # La IP pública la crea el Service LoadBalancer (no Terraform). El DNS label se declara como anotación del
+      # Service: el cloud provider de AKS lo aplica sobre esa misma IP, sin recrearla. Como cada ejecución pasa
+      # todas las anotaciones a helm upgrade, una actualización no las pierde.
       - name: Install Ingress NGINX
         env:
           CHART_VERSION: ${{ inputs.ingress-nginx-chart-version }}
+          DNS_LABEL: ${{ inputs.ingress-dns-label }}
         run: |
           set -euo pipefail
-          helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update
+          if [[ -n "$DNS_LABEL" && ! "$DNS_LABEL" =~ ^[a-z][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
+            echo "::error::ingress-dns-label inválido: '$DNS_LABEL' (minúsculas, números y guiones; 3-63; empieza por letra)"; exit 1
+          fi
           # La anotación del health probe es necesaria para el Azure Load Balancer.
+          args=(--set 'controller.service.annotations.service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path=/healthz'
+                --set 'controller.service.externalTrafficPolicy=Local')
+          if [[ -n "$DNS_LABEL" ]]; then
+            args+=(--set-string "controller.service.annotations.service\.beta\.kubernetes\.io/azure-dns-label-name=${DNS_LABEL}")
+          fi
+          helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update
           helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
-            --version "$CHART_VERSION" --namespace ingress-nginx --create-namespace \
-            --set controller.service.annotations."service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path"=/healthz \
-            --set controller.service.externalTrafficPolicy=Local \
+            --version "$CHART_VERSION" --namespace ingress-nginx --create-namespace "${args[@]}" \
             --wait --rollback-on-failure --timeout "${TIMEOUT}s"
 
       # Sin Dex ni Notifications (nodo pequeño; SSO con Entra ID se puede añadir después).
@@ -185,8 +204,10 @@ jobs:
           ARGOCD_CHART_VERSION: ${{ inputs.argocd-chart-version }}
           ARGOCD_PUBLIC: ${{ inputs.argocd-public }}
           ARGOCD_ALLOWED_CIDRS: ${{ inputs.argocd-allowed-cidrs }}
+          DNS_LABEL: ${{ inputs.ingress-dns-label }}
         run: |
           set -euo pipefail
+          kubectl get service -n ingress-nginx ingress-nginx-controller -o wide
           kubectl rollout status -n ingress-nginx deployment/ingress-nginx-controller --timeout="${TIMEOUT}s"
           kubectl get ingressclass nginx
           deadline=$((SECONDS + TIMEOUT)); ip=""
@@ -197,6 +218,30 @@ jobs:
               sleep 10
             fi
           done
+          # FQDN: se lee del recurso Azure (dnsSettings de la IP del Service), nunca se construye a mano.
+          fqdn=""
+          if [[ -n "$DNS_LABEL" ]]; then
+            until [[ -n "$fqdn" ]]; do
+              fqdn="$(az network public-ip list --query "[?ipAddress=='${ip}'].dnsSettings.fqdn | [0]" -o tsv)"
+              if [[ -z "$fqdn" ]]; then
+                (( SECONDS < deadline )) || { echo "::error::La IP ${ip} no tiene DNS label tras ${TIMEOUT}s (¿label ocupado en la región?)"; exit 1; }
+                sleep 10
+              fi
+            done
+            [[ "$fqdn" == "${DNS_LABEL}."*".cloudapp.azure.com" ]] || { echo "::error::FQDN inesperado: '$fqdn'"; exit 1; }
+            resolved=""
+            until [[ "$resolved" == "$ip" ]]; do
+              resolved="$(getent ahostsv4 "$fqdn" | awk 'NR==1 {print $1}' || true)"
+              if [[ "$resolved" != "$ip" ]]; then
+                (( SECONDS < deadline )) || { echo "::error::${fqdn} resuelve a '${resolved}', se esperaba ${ip}"; exit 1; }
+                sleep 10
+              fi
+            done
+            # Cualquier respuesta HTTP prueba el puerto (sin Ingress de la app, NGINX responde 404).
+            code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://${fqdn}/" || true)"
+            [[ "$code" != 000 ]] || { echo "::error::http://${fqdn} no responde en el puerto 80"; exit 1; }
+            echo "fqdn=${fqdn}" >> "$GITHUB_OUTPUT"
+          fi
           kubectl get namespace "$NAMESPACE" --show-labels
           if [[ -n "$ARGOCD_CHART_VERSION" ]]; then
             for d in argocd-server argocd-repo-server; do kubectl rollout status -n argocd "deployment/$d" --timeout="${TIMEOUT}s"; done
@@ -207,9 +252,10 @@ jobs:
             echo "### AKS bootstrap"
             echo "- Nodos Ready: $(kubectl get nodes --no-headers | wc -l | tr -d ' ')"
             echo "- Ingress NGINX: $(helm list -n ingress-nginx -f '^ingress-nginx$' -o json | jq -r '.[0].chart'), IP \`${ip}\`"
+            if [[ -n "$fqdn" ]]; then echo "- FQDN: \`${fqdn}\` → \`${ip}\` (DNS y puerto 80 verificados; HTTP ${code})"; fi
             echo "- Namespace \`${NAMESPACE}\`: Pod Security restricted"
             if [[ -n "$ARGOCD_CHART_VERSION" ]]; then
-              if [[ "$ARGOCD_PUBLIC" == true ]]; then access="UI pública en https://${ip}/argocd (CIDRs: ${ARGOCD_ALLOWED_CIDRS:-cualquiera})"; else access="UI solo por port-forward"; fi
+              if [[ "$ARGOCD_PUBLIC" == true ]]; then access="UI pública en https://${fqdn:-$ip}/argocd (CIDRs: ${ARGOCD_ALLOWED_CIDRS:-cualquiera})"; else access="UI solo por port-forward"; fi
               echo "- Argo CD: $(helm list -n argocd -f '^argocd$' -o json | jq -r '.[0].app_version') (chart ${ARGOCD_CHART_VERSION}), ${access}"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
