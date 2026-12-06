@@ -146,14 +146,20 @@ jobs:
 
       # Sin Dex ni Notifications (nodo pequeño; SSO con Entra ID se puede añadir después).
       # argocd-public=false: argocd-server queda ClusterIP y solo se accede con kubectl port-forward.
-      # argocd-public=true: Ingress sin host en /argocd por Ingress NGINX. NGINX termina TLS (certificado por
-      # defecto, autofirmado) y argocd-server sirve HTTP interno (server.insecure). Opcional: lista de CIDRs.
+      # argocd-public=true: Ingress en /argocd por Ingress NGINX. NGINX termina TLS (certificado por defecto,
+      # autofirmado) y argocd-server sirve HTTP interno (server.insecure). Opcional: lista de CIDRs.
+      # Reglas: una sin host (IP) y, con ingress-dns-label, otra con el FQDN <label>.<región>.cloudapp.azure.com.
+      # La segunda es necesaria si una app declara ese host: ingress-nginx crea un server block por host y las rutas
+      # sin host (como /argocd) dejarían de responder por el FQDN.
       - name: Install Argo CD
         if: ${{ inputs.argocd-chart-version != '' }}
         env:
           CHART_VERSION: ${{ inputs.argocd-chart-version }}
           PUBLIC: ${{ inputs.argocd-public }}
           ALLOWED_CIDRS: ${{ inputs.argocd-allowed-cidrs }}
+          DNS_LABEL: ${{ inputs.ingress-dns-label }}
+          AKS_NAME: ${{ inputs.aks-cluster-name }}
+          AKS_RG: ${{ inputs.aks-resource-group }}
         run: |
           set -euo pipefail
           if [[ -n "$ALLOWED_CIDRS" && ! "$ALLOWED_CIDRS" =~ ^[0-9./,:a-fA-F\ ]+$ ]]; then
@@ -178,6 +184,14 @@ jobs:
           if [[ -n "$ALLOWED_CIDRS" ]]; then
             annotation="nginx.ingress.kubernetes.io/whitelist-source-range: \"${ALLOWED_CIDRS// /}\""
           fi
+          http_rule='http: {paths: [{path: /argocd, pathType: Prefix, backend: {service: {name: argocd-server, port: {name: http}}}}]}'
+          host_rule=""
+          if [[ -n "$DNS_LABEL" ]]; then
+            location="$(az aks show -g "$AKS_RG" -n "$AKS_NAME" --query location -o tsv)"
+            [[ "$location" =~ ^[a-z0-9]+$ ]] || { echo "::error::región del AKS inesperada: '$location'"; exit 1; }
+            host_rule="- host: ${DNS_LABEL}.${location}.cloudapp.azure.com
+                ${http_rule}"
+          fi
           kubectl apply -f - <<MANIFEST
           apiVersion: networking.k8s.io/v1
           kind: Ingress
@@ -190,15 +204,8 @@ jobs:
           spec:
             ingressClassName: nginx
             rules:
-              - http:
-                  paths:
-                    - path: /argocd
-                      pathType: Prefix
-                      backend:
-                        service:
-                          name: argocd-server
-                          port:
-                            name: http
+              - ${http_rule}
+              ${host_rule}
           MANIFEST
 
       # Después del namespace de la app: los Application apuntan a él y Argo CD no lo crea.
