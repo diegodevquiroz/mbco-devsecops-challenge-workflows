@@ -173,7 +173,7 @@ Escribe la imagen publicada en el archivo de values del repo y abre un PR (rama 
 | `ingress-dns-label` | no | `''` | DNS label de Azure para la IP pública del Ingress (<label>.<región>.cloudapp.azure.com). Único en la región. Vacío = sin FQDN. |
 | `argocd-chart-version` | no | `''` | Versión del chart argo-cd a instalar en el namespace argocd. Vacío = no instalar Argo CD. |
 | `argocd-apps-path` | no | `''` | Directorio del repo que llama con el gobierno de Argo CD (Namespace, AppProject, Application raíz) a aplicar tras instalarlo. Vacío = ninguno. |
-| `argocd-public` | no | `false` | Publica la UI de Argo CD en http(s)://<IP del Ingress>/argocd a través de Ingress NGINX y, con `ingress-dns-label`, también con el host del FQDN (para que conviva con apps que declaren ese host). false = solo port-forward. |
+| `argocd-public` | no | `false` | Publica la UI de Argo CD en http(s)://<IP del Ingress>/argocd a través de Ingress NGINX. false = solo port-forward. |
 | `argocd-allowed-cidrs` | no | `''` | CIDRs con acceso a la UI pública de Argo CD, separados por coma (p. ej. 203.0.113.10/32). Vacío = cualquier IP. |
 | `timeout-seconds` | no | `600` | Timeout de cada verificación en segundos. |
 | `environment` | sí | — | GitHub Environment del job (fija el subject OIDC de la identidad de infraestructura). |

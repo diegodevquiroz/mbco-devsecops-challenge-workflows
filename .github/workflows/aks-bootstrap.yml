@@ -38,7 +38,7 @@ on:
         required: false
         default: ''
       argocd-public:
-        description: Publica la UI de Argo CD en http(s)://<IP del Ingress>/argocd a través de Ingress NGINX. false = solo port-forward.
+        description: Publica la UI de Argo CD en http(s)://<IP del Ingress> a través de Ingress NGINX. false = solo port-forward.
         type: boolean
         required: false
         default: false
@@ -146,11 +146,8 @@ jobs:
 
       # Sin Dex ni Notifications (nodo pequeño; SSO con Entra ID se puede añadir después).
       # argocd-public=false: argocd-server queda ClusterIP y solo se accede con kubectl port-forward.
-      # argocd-public=true: Ingress en /argocd por Ingress NGINX. NGINX termina TLS (certificado por defecto,
-      # autofirmado) y argocd-server sirve HTTP interno (server.insecure). Opcional: lista de CIDRs.
-      # Reglas: una sin host (IP) y, con ingress-dns-label, otra con el FQDN <label>.<región>.cloudapp.azure.com.
-      # La segunda es necesaria si una app declara ese host: ingress-nginx crea un server block por host y las rutas
-      # sin host (como /argocd) dejarían de responder por el FQDN.
+      # argocd-public=true: Ingress sin host en /argocd por Ingress NGINX. NGINX termina TLS (certificado por
+      # defecto, autofirmado) y argocd-server sirve HTTP interno (server.insecure). Opcional: lista de CIDRs.
       - name: Install Argo CD
         if: ${{ inputs.argocd-chart-version != '' }}
         env:
@@ -168,8 +165,8 @@ jobs:
           args=(--set dex.enabled=false --set notifications.enabled=false)
           if [[ "$PUBLIC" == true ]]; then
             args+=(--set-string 'configs.params.server\.insecure=true'
-                   --set-string 'configs.params.server\.rootpath=/argocd'
-                   --set-string 'configs.params.server\.basehref=/argocd')
+                   --set-string 'configs.params.server\.rootpath=/'
+                   --set-string 'configs.params.server\.basehref=/')
           fi
           helm repo add argo https://argoproj.github.io/argo-helm --force-update
           helm upgrade --install argocd argo/argo-cd \
@@ -184,7 +181,7 @@ jobs:
           if [[ -n "$ALLOWED_CIDRS" ]]; then
             annotation="nginx.ingress.kubernetes.io/whitelist-source-range: \"${ALLOWED_CIDRS// /}\""
           fi
-          http_rule='http: {paths: [{path: /argocd, pathType: Prefix, backend: {service: {name: argocd-server, port: {name: http}}}}]}'
+          http_rule='http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: argocd-server, port: {name: http}}}}]}'
           host_rule=""
           if [[ -n "$DNS_LABEL" ]]; then
             location="$(az aks show -g "$AKS_RG" -n "$AKS_NAME" --query location -o tsv)"
@@ -285,7 +282,7 @@ jobs:
             if [[ -n "$fqdn" ]]; then echo "- FQDN: \`${fqdn}\` → \`${ip}\` (DNS y puerto 80 verificados; HTTP ${code})"; fi
             echo "- Namespace \`${NAMESPACE}\`: Pod Security restricted"
             if [[ -n "$ARGOCD_CHART_VERSION" ]]; then
-              if [[ "$ARGOCD_PUBLIC" == true ]]; then access="UI pública en https://${fqdn:-$ip}/argocd (CIDRs: ${ARGOCD_ALLOWED_CIDRS:-cualquiera})"; else access="UI solo por port-forward"; fi
+              if [[ "$ARGOCD_PUBLIC" == true ]]; then access="UI pública en https://${fqdn:-$ip}/ (CIDRs: ${ARGOCD_ALLOWED_CIDRS:-cualquiera})"; else access="UI solo por port-forward"; fi
               if [[ -n "$ARGOCD_APPS_PATH" ]]; then
                 echo "- Argo CD Applications: $(kubectl get applications -n argocd -o jsonpath='{range .items[*]}{.metadata.name} ({.status.sync.status}/{.status.health.status}) {end}')"
               fi
