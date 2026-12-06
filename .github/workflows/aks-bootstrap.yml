@@ -1,5 +1,5 @@
-# Bootstrap idempotente post-AKS: valida acceso (kubectl get nodes), instala Ingress NGINX con Helm
-# y crea el namespace de la aplicación con Pod Security Admission "restricted".
+# Bootstrap idempotente post-AKS: valida acceso (kubectl get nodes), instala Ingress NGINX con Helm,
+# opcionalmente Argo CD (GitOps) y crea el namespace de la aplicación con Pod Security Admission "restricted".
 name: AKS Bootstrap
 
 on:
@@ -22,6 +22,21 @@ on:
         type: string
         required: false
         default: 4.15.1
+      argocd-chart-version:
+        description: Versión del chart argo-cd a instalar en el namespace argocd. Vacío = no instalar Argo CD.
+        type: string
+        required: false
+        default: ''
+      argocd-public:
+        description: Publica la UI de Argo CD en http(s)://<IP del Ingress>/argocd a través de Ingress NGINX. false = solo port-forward.
+        type: boolean
+        required: false
+        default: false
+      argocd-allowed-cidrs:
+        description: CIDRs con acceso a la UI pública de Argo CD, separados por coma (p. ej. 203.0.113.10/32). Vacío = cualquier IP.
+        type: string
+        required: false
+        default: ''
       timeout-seconds:
         description: Timeout de cada verificación en segundos.
         type: number
@@ -99,6 +114,63 @@ jobs:
             --set controller.service.externalTrafficPolicy=Local \
             --wait --rollback-on-failure --timeout "${TIMEOUT}s"
 
+      # Sin Dex ni Notifications (nodo pequeño; SSO con Entra ID se puede añadir después).
+      # argocd-public=false: argocd-server queda ClusterIP y solo se accede con kubectl port-forward.
+      # argocd-public=true: Ingress sin host en /argocd por Ingress NGINX. NGINX termina TLS (certificado por
+      # defecto, autofirmado) y argocd-server sirve HTTP interno (server.insecure). Opcional: lista de CIDRs.
+      - name: Install Argo CD
+        if: ${{ inputs.argocd-chart-version != '' }}
+        env:
+          CHART_VERSION: ${{ inputs.argocd-chart-version }}
+          PUBLIC: ${{ inputs.argocd-public }}
+          ALLOWED_CIDRS: ${{ inputs.argocd-allowed-cidrs }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ALLOWED_CIDRS" && ! "$ALLOWED_CIDRS" =~ ^[0-9./,:a-fA-F\ ]+$ ]]; then
+            echo "::error::argocd-allowed-cidrs inválido: '$ALLOWED_CIDRS'"; exit 1
+          fi
+          args=(--set dex.enabled=false --set notifications.enabled=false)
+          if [[ "$PUBLIC" == true ]]; then
+            args+=(--set-string 'configs.params.server\.insecure=true'
+                   --set-string 'configs.params.server\.rootpath=/argocd'
+                   --set-string 'configs.params.server\.basehref=/argocd')
+          fi
+          helm repo add argo https://argoproj.github.io/argo-helm --force-update
+          helm upgrade --install argocd argo/argo-cd \
+            --version "$CHART_VERSION" --namespace argocd --create-namespace "${args[@]}" \
+            --wait --rollback-on-failure --timeout "${TIMEOUT}s"
+
+          if [[ "$PUBLIC" != true ]]; then
+            kubectl delete ingress argocd-server -n argocd --ignore-not-found
+            exit 0
+          fi
+          annotation=""
+          if [[ -n "$ALLOWED_CIDRS" ]]; then
+            annotation="nginx.ingress.kubernetes.io/whitelist-source-range: \"${ALLOWED_CIDRS// /}\""
+          fi
+          kubectl apply -f - <<MANIFEST
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: argocd-server
+            namespace: argocd
+            annotations:
+              nginx.ingress.kubernetes.io/backend-protocol: HTTP
+              ${annotation}
+          spec:
+            ingressClassName: nginx
+            rules:
+              - http:
+                  paths:
+                    - path: /argocd
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: argocd-server
+                          port:
+                            name: http
+          MANIFEST
+
       - name: Create application namespace
         run: |
           set -euo pipefail
@@ -109,6 +181,10 @@ jobs:
 
       - name: Validate installed components
         id: validate
+        env:
+          ARGOCD_CHART_VERSION: ${{ inputs.argocd-chart-version }}
+          ARGOCD_PUBLIC: ${{ inputs.argocd-public }}
+          ARGOCD_ALLOWED_CIDRS: ${{ inputs.argocd-allowed-cidrs }}
         run: |
           set -euo pipefail
           kubectl rollout status -n ingress-nginx deployment/ingress-nginx-controller --timeout="${TIMEOUT}s"
@@ -122,12 +198,20 @@ jobs:
             fi
           done
           kubectl get namespace "$NAMESPACE" --show-labels
+          if [[ -n "$ARGOCD_CHART_VERSION" ]]; then
+            for d in argocd-server argocd-repo-server; do kubectl rollout status -n argocd "deployment/$d" --timeout="${TIMEOUT}s"; done
+            kubectl rollout status -n argocd statefulset/argocd-application-controller --timeout="${TIMEOUT}s"
+          fi
           echo "ip=${ip}" >> "$GITHUB_OUTPUT"
           {
             echo "### AKS bootstrap"
             echo "- Nodos Ready: $(kubectl get nodes --no-headers | wc -l | tr -d ' ')"
             echo "- Ingress NGINX: $(helm list -n ingress-nginx -f '^ingress-nginx$' -o json | jq -r '.[0].chart'), IP \`${ip}\`"
             echo "- Namespace \`${NAMESPACE}\`: Pod Security restricted"
+            if [[ -n "$ARGOCD_CHART_VERSION" ]]; then
+              if [[ "$ARGOCD_PUBLIC" == true ]]; then access="UI pública en https://${ip}/argocd (CIDRs: ${ARGOCD_ALLOWED_CIDRS:-cualquiera})"; else access="UI solo por port-forward"; fi
+              echo "- Argo CD: $(helm list -n argocd -f '^argocd$' -o json | jq -r '.[0].app_version') (chart ${ARGOCD_CHART_VERSION}), ${access}"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Diagnostics on failure
@@ -137,3 +221,4 @@ jobs:
           kubectl get all -n ingress-nginx -o wide || true
           kubectl get events -n ingress-nginx --sort-by=.lastTimestamp | tail -n 30 || true
           helm history ingress-nginx -n ingress-nginx || true
+          kubectl get pods -n argocd -o wide 2>/dev/null || true

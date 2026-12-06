@@ -52,7 +52,7 @@ scripts/             validate.sh + check-contracts.py
 | `release.yml` | Imagen → ACR | `build` → `image` | Trivy encuentra un CVE `CRITICAL`/`HIGH` con fix o un secreto. En ese caso la imagen **no se publica** |
 | `helm-deploy.yml` | Despliegue | `deploy` (en el environment indicado) | La imagen no viene por digest, el rollout falla (rollback automático) o falla el E2E: pods, endpoints, HPA, Ingress, HTTP 200 y contenido |
 | `terraform-apply.yml` | Infraestructura | `validate` → `plan` → `apply` | Fallan fmt, validate o plan. Apply y destroy esperan la aprobación de `apply-environment` |
-| `aks-bootstrap.yml` | Post-AKS | `bootstrap` | No hay acceso al clúster, falla Ingress NGINX o falta la IP pública |
+| `aks-bootstrap.yml` | Post-AKS | `bootstrap` | No hay acceso al clúster, falla Ingress NGINX o Argo CD, o falta la IP pública |
 
 Artefactos que generan:
 - `java-test-results` (ci y release).
@@ -170,6 +170,9 @@ Los IDs de Azure (`azure-client-id`, `azure-tenant-id`, `azure-subscription-id`)
 | `aks-resource-group` | sí | — | Resource group del clúster AKS. |
 | `namespace` | sí | — | Namespace de la aplicación a crear. |
 | `ingress-nginx-chart-version` | no | `4.15.1` | Versión del chart ingress-nginx. |
+| `argocd-chart-version` | no | `''` | Versión del chart argo-cd a instalar en el namespace argocd. Vacío = no instalar Argo CD. |
+| `argocd-public` | no | `false` | Publica la UI de Argo CD en http(s)://<IP del Ingress>/argocd a través de Ingress NGINX. false = solo port-forward. |
+| `argocd-allowed-cidrs` | no | `''` | CIDRs con acceso a la UI pública de Argo CD, separados por coma (p. ej. 203.0.113.10/32). Vacío = cualquier IP. |
 | `timeout-seconds` | no | `600` | Timeout de cada verificación en segundos. |
 | `environment` | sí | — | GitHub Environment del job (fija el subject OIDC de la identidad de infraestructura). |
 | `azure-client-id` | sí | — | Client ID de la identidad federada (AKS RBAC Cluster Admin). |
@@ -277,7 +280,7 @@ Además:
 | Tipo | Versión fijada |
 |---|---|
 | Actions de terceros | SHA de 40 caracteres con comentario `# vX.Y.Z` (`actions/*`, `azure/*`, `docker/*`, `github/codeql-action`, `hashicorp/setup-terraform`, `aquasecurity/setup-trivy`, `actions/dependency-review-action`) |
-| Herramientas | Trivy `v0.76.2`, Checkov `3.4.14`, Terraform `1.17.2`, kubectl `v1.37.3`, kubelogin `v0.2.22`, Helm `v4.3.2`, ingress-nginx chart `4.15.1`, Maven exacto (input) |
+| Herramientas | Trivy `v0.76.2`, Checkov `3.4.14`, Terraform `1.17.2`, kubectl `v1.37.3`, kubelogin `v0.2.22`, Helm `v4.3.2`, ingress-nginx chart `4.15.1`, argo-cd chart (input del consumidor; referencia `10.20.4`), Maven exacto (input) |
 | Azure | Identidades con federated credentials y roles creados por el repo de infraestructura (ver su `bootstrap/bootstrap.sh`) |
 | GitHub | Environments con *Required reviewers* para apply y deploy; GHAS (CodeQL, Dependency Review, Secret Scanning) en el consumidor |
 

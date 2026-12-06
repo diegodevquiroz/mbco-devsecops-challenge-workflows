@@ -51,6 +51,9 @@ jobs:
       aks-cluster-name: my-aks # ajustar
       aks-resource-group: my-rg # ajustar
       namespace: my-namespace # ajustar
+      argocd-chart-version: 10.20.4 # Argo CD v3.6.4; vacío = sin Argo CD
+      argocd-public: false # ajustar: true publica la UI en /argocd del Ingress
+      argocd-allowed-cidrs: '' # ajustar: CIDRs permitidos; vacío = cualquier IP
       azure-client-id: ${{ vars.AZURE_INFRA_CLIENT_ID }}
       azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
       azure-subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
