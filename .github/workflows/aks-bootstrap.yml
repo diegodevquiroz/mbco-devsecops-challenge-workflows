@@ -148,6 +148,9 @@ jobs:
       # argocd-public=false: argocd-server queda ClusterIP y solo se accede con kubectl port-forward.
       # argocd-public=true: Ingress sin host en /argocd por Ingress NGINX. NGINX termina TLS (certificado por
       # defecto, autofirmado) y argocd-server sirve HTTP interno (server.insecure). Opcional: lista de CIDRs.
+      # Salud del HPA: sin métricas todavía (pod recién creado) cuenta como Progressing, no como Degraded.
+      # Kubernetes tarda 1-2 min en tener la primera métrica de CPU de un pod nuevo (arranque + metrics-server +
+      # HPA). Los errores reales (escala, selector, tipo de métrica) siguen siendo Degraded.
       - name: Install Argo CD
         if: ${{ inputs.argocd-chart-version != '' }}
         env:
@@ -162,7 +165,37 @@ jobs:
           if [[ -n "$ALLOWED_CIDRS" && ! "$ALLOWED_CIDRS" =~ ^[0-9./,:a-fA-F\ ]+$ ]]; then
             echo "::error::argocd-allowed-cidrs inválido: '$ALLOWED_CIDRS'"; exit 1
           fi
-          args=(--set dex.enabled=false --set notifications.enabled=false)
+          values="${RUNNER_TEMP}/argocd-values.yaml"
+          cat > "$values" <<'VALUES'
+          configs:
+            cm:
+              resource.customizations.health.autoscaling_HorizontalPodAutoscaler: |
+                local degraded = {FailedGetScale = true, FailedUpdateScale = true, FailedRescale = true,
+                  InvalidSelector = true, InvalidMetricSourceType = true, FailedConvertHPA = true}
+                local waitingMetrics = {FailedGetResourceMetric = true, FailedGetContainerResourceMetric = true,
+                  FailedGetPodsMetric = true, FailedGetObjectMetric = true, FailedGetExternalMetric = true,
+                  FailedComputeMetricsReplicas = true}
+                if obj.status == nil or obj.status.conditions == nil then
+                  return {status = "Progressing", message = "Esperando el estado del HPA"}
+                end
+                for _, c in ipairs(obj.status.conditions) do
+                  if c.status == "False" and degraded[c.reason] then
+                    return {status = "Degraded", message = c.message}
+                  end
+                end
+                for _, c in ipairs(obj.status.conditions) do
+                  if c.type == "ScalingActive" and c.status == "False" and waitingMetrics[c.reason] then
+                    return {status = "Progressing", message = "Esperando métricas (pod recién creado): " .. (c.message or "")}
+                  end
+                end
+                for _, c in ipairs(obj.status.conditions) do
+                  if c.type == "AbleToScale" and c.status == "True" then
+                    return {status = "Healthy", message = c.message}
+                  end
+                end
+                return {status = "Progressing", message = "Esperando el estado del HPA"}
+          VALUES
+          args=(-f "$values" --set dex.enabled=false --set notifications.enabled=false)
           if [[ "$PUBLIC" == true ]]; then
             # UI en la raíz del host: rootpath y basehref vacíos. Con "/" argocd-server responde 404 en todas las rutas.
             args+=(--set-string 'configs.params.server\.insecure=true'
